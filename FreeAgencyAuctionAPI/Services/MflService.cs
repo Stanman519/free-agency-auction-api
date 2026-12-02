@@ -1456,44 +1456,9 @@ namespace FreeAgencyAuctionAPI.Services
 
         public async Task ProposeMflTrade(TradeRequest req)
         {
-            var hasSenderEats = req.SendingAssets.SelectMany(a => a.CapEats).Any();
-            var hasReceiverEats = req.ReceivingAssets.SelectMany(a => a.CapEats).Any();
-
             var botId = Utils.leagueBotDict.TryGetValue(req.LeagueId, out var x) ? x : string.Empty;
             var now = DateTime.UtcNow;
-            var comment = $"THIS TRADE INCLUDES SALARY CAP EATING. - - - "; 
-              
-            if (hasSenderEats) {
-                comment = comment + $"{req.SenderTeamName} will eat these salary portions: - - - ";
-                req.SendingAssets.ForEach(a =>
-                {
-                    if (!a.MflId.StartsWith("DP_") && !a.MflId.StartsWith("FP_") && a.CapEats.Any())
-                    {
-                        comment = comment + $"{a.PlayerDetails.FullName}: - - - ";
-                        a.CapEats.ForEach(c =>
-                        {
-                            comment = comment + $"************ {c.Year}: ${c.Amount} - - - ";
-                        });
-                    }
-                });
-            }
-            if (hasReceiverEats)
-            {
-                comment = comment + $"{req.ReceiverTeamName} will eat these salary portions: - - - ";
-                req.ReceivingAssets.ForEach(a =>
-                {
-                    if (!a.MflId.StartsWith("DP_") && !a.MflId.StartsWith("FP_") && a.CapEats.Any())
-                    {
-                        comment = comment + $"{a.PlayerDetails.FullName}: - - - ";
-                        a.CapEats.ForEach(c =>
-                        {
-                            comment = comment + $"************ {c.Year}: ${c.Amount} - - - ";
-                        });
-                    }
-                });
-            }
-
-            comment = comment + $" * * * * If you would like to counter with a trade that involves salary cap eating, you'll need to go to fanpools.net";
+            var comment = BuildTradeComment(req);
 
             var sendingAssetIds = string.Join(",", req.SendingAssets.Select(a => a.MflId).ToList());
             var receivingAssetIds = string.Join(",", req.ReceivingAssets.Select(a => a.MflId).ToList());
@@ -1524,6 +1489,35 @@ namespace FreeAgencyAuctionAPI.Services
                 _logger.LogError(e, "trade offer fail");
                 throw;
             }
+        }
+
+        // Single line: MFL strips newlines. Must always contain "fanpools.net" —
+        // dead-cap-tracker PostTradeOffersToGroup uses it to skip duplicate GroupMe tags.
+        public static string BuildTradeComment(TradeRequest req)
+        {
+            static string Side(string team, List<TradeOfferAsset> assets)
+            {
+                var players = (assets ?? new List<TradeOfferAsset>())
+                    .Where(a => a.MflId != null && !a.MflId.StartsWith("DP_") && !a.MflId.StartsWith("FP_"))
+                    .Select(a => new
+                    {
+                        Name = a.PlayerDetails?.FullName ?? a.MflId,
+                        Eats = (a.CapEats ?? new List<CapEat>()).Where(c => c.Amount != 0).OrderBy(c => c.Year).ToList()
+                    })
+                    .Where(p => p.Eats.Count > 0)
+                    .Select(p => $"{p.Name} {string.Join(", ", p.Eats.Select(c => $"{c.Year} ${c.Amount}"))}")
+                    .ToList();
+                return players.Count == 0 ? null : $"{team} eats: {string.Join("; ", players)}";
+            }
+
+            var sections = new[]
+            {
+                Side(req.SenderTeamName, req.SendingAssets),
+                Side(req.ReceiverTeamName, req.ReceivingAssets)
+            }.Where(s => s != null).ToList();
+
+            if (sections.Count == 0) return "Sent via fanpools.net";
+            return $"Cap eats (fanpools.net) | {string.Join(" | ", sections)} | Counter w/ cap eats at fanpools.net";
         }
 
         public async Task<PendingTradeResponse> GetMyPendingTrades(int leagueId, int mflFranchiseId)
