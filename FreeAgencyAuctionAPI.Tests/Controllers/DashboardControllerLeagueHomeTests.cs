@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using FreeAgencyAuctionAPI.Models;
 using FreeAgencyAuctionAPI.Repos;
 using FreeAgencyAuctionAPI.Services;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -47,7 +48,7 @@ namespace FreeAgencyAuctionAPI.Tests.Controllers
             var profile = BuildProfile(leagueId, (1, 211), (2, 250));
 
             var ownerSvcMock = new Mock<IOwnerService>();
-            ownerSvcMock.Setup(s => s.SynchronizeAuthorizedUser(It.IsAny<AuthUser>())).ReturnsAsync(profile);
+            ownerSvcMock.Setup(s => s.SynchronizeAuthorizedUser(It.IsAny<AuthUser>(), It.IsAny<string>(), It.IsAny<bool>())).ReturnsAsync(profile);
 
             var mflMock = new Mock<IMflService>();
             mflMock.Setup(m => m.GetTagAndTaxiInfos(leagueId, It.IsAny<LeagueOwnerDTO>()))
@@ -79,6 +80,7 @@ namespace FreeAgencyAuctionAPI.Tests.Controllers
                 db,
                 Mock.Of<IGMBot>(),
                 ownerRepoMock.Object);
+            controller.ControllerContext = WithSub("auth0|x");
 
             var result = await controller.GetOnLoadInfo(new AuthUser { Sub = "auth0|x" }, leagueId.ToString());
 
@@ -102,7 +104,7 @@ namespace FreeAgencyAuctionAPI.Tests.Controllers
             var profile = new OwnerDTO { OwnerId = 1, Leagues = new List<LeagueOwnerDTO>() };
 
             var ownerSvcMock = new Mock<IOwnerService>();
-            ownerSvcMock.Setup(s => s.SynchronizeAuthorizedUser(It.IsAny<AuthUser>())).ReturnsAsync(profile);
+            ownerSvcMock.Setup(s => s.SynchronizeAuthorizedUser(It.IsAny<AuthUser>(), It.IsAny<string>(), It.IsAny<bool>())).ReturnsAsync(profile);
 
             var mflMock = new Mock<IMflService>();
             var ownerRepoMock = new Mock<IOwnerRepo>();
@@ -116,11 +118,91 @@ namespace FreeAgencyAuctionAPI.Tests.Controllers
                 db,
                 Mock.Of<IGMBot>(),
                 ownerRepoMock.Object);
+            controller.ControllerContext = WithSub("auth0|x");
 
             await controller.GetOnLoadInfo(new AuthUser { Sub = "auth0|x" }, null);
 
             mflMock.Verify(m => m.GetSalaryCapRoom(It.IsAny<int>()), Times.Never);
             ownerRepoMock.Verify(r => r.UpdateCapRoomForAllOwners(It.IsAny<List<int>>(), It.IsAny<int>()), Times.Never);
+        }
+
+        private static ControllerContext WithSub(string sub) => new()
+        {
+            HttpContext = new DefaultHttpContext
+            {
+                User = sub == null
+                    ? new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity())
+                    : new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+                        new[] { new System.Security.Claims.Claim("sub", sub) }, "Bearer"))
+            }
+        };
+
+        private DashboardController BareController(AuctionContext db, Mock<IOwnerService> ownerSvc) => new(
+            Mock.Of<ILeagueService>(), Mock.Of<IMflService>(), ownerSvc.Object, Mock.Of<IPlayerRepo>(),
+            Mock.Of<ILogger<DashboardController>>(), db, Mock.Of<IGMBot>(), Mock.Of<IOwnerRepo>());
+
+        [Fact]
+        public async Task Auth_UsesTokenSub_NotBodySub()
+        {
+            var db = NewDb(nameof(Auth_UsesTokenSub_NotBodySub));
+            var ownerSvc = new Mock<IOwnerService>();
+            AuthUser captured = null;
+            ownerSvc.Setup(s => s.SynchronizeAuthorizedUser(It.IsAny<AuthUser>(), It.IsAny<string>(), It.IsAny<bool>()))
+                .Callback<AuthUser, string, bool>((u, _, _) => captured = u)
+                .ReturnsAsync(new OwnerDTO { OwnerId = 1, Leagues = new List<LeagueOwnerDTO>() });
+            var controller = BareController(db, ownerSvc);
+            controller.ControllerContext = WithSub("auth0|me");
+
+            var result = await controller.SynchronizeAuth0ToDbOwner(new AuthUser { Sub = "auth0|victim" }, null);
+
+            Assert.IsType<OkObjectResult>(result);
+            Assert.Equal("auth0|me", captured.Sub);
+        }
+
+        [Fact]
+        public async Task Auth_LinkRequired_Returns409_WithExistingProvider()
+        {
+            var db = NewDb(nameof(Auth_LinkRequired_Returns409_WithExistingProvider));
+            var ownerSvc = new Mock<IOwnerService>();
+            ownerSvc.Setup(s => s.SynchronizeAuthorizedUser(It.IsAny<AuthUser>(), It.IsAny<string>(), false))
+                .ThrowsAsync(new LinkRequiredException("google-oauth2"));
+            var controller = BareController(db, ownerSvc);
+            controller.ControllerContext = WithSub("auth0|new");
+
+            var result = await controller.SynchronizeAuth0ToDbOwner(new AuthUser(), null);
+
+            var obj = Assert.IsType<ObjectResult>(result);
+            Assert.Equal(409, obj.StatusCode);
+            Assert.Contains("google-oauth2", System.Text.Json.JsonSerializer.Serialize(obj.Value));
+        }
+
+        [Fact]
+        public async Task LinkIdentity_PassesTokenSubAndBothTokens()
+        {
+            var db = NewDb(nameof(LinkIdentity_PassesTokenSubAndBothTokens));
+            var ownerSvc = new Mock<IOwnerService>();
+            ownerSvc.Setup(s => s.LinkIdentities("auth0|me", "my-token", "other-token"))
+                .ReturnsAsync(new OwnerDTO { OwnerId = 7, Leagues = new List<LeagueOwnerDTO>() });
+            var controller = BareController(db, ownerSvc);
+            controller.ControllerContext = WithSub("auth0|me");
+            controller.ControllerContext.HttpContext.Request.Headers.Authorization = "Bearer my-token";
+
+            var result = await controller.LinkIdentity(new DashboardController.LinkIdentityBody { OtherAccessToken = "other-token" });
+
+            Assert.IsType<OkObjectResult>(result);
+        }
+
+        [Fact]
+        public async Task Auth_NoToken_Unauthorized()
+        {
+            var db = NewDb(nameof(Auth_NoToken_Unauthorized));
+            var ownerSvc = new Mock<IOwnerService>();
+            var controller = BareController(db, ownerSvc);
+            controller.ControllerContext = WithSub(null);
+
+            Assert.IsType<UnauthorizedResult>(await controller.SynchronizeAuth0ToDbOwner(new AuthUser { Sub = "auth0|victim" }, null));
+            Assert.IsType<UnauthorizedResult>(await controller.GetOnLoadInfo(new AuthUser { Sub = "auth0|victim" }, null));
+            ownerSvc.Verify(s => s.SynchronizeAuthorizedUser(It.IsAny<AuthUser>(), It.IsAny<string>(), It.IsAny<bool>()), Times.Never);
         }
     }
 }

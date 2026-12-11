@@ -3,6 +3,7 @@ using FreeAgencyAuctionAPI.Models;
 using FreeAgencyAuctionAPI.Models.Confidence;
 using FreeAgencyAuctionAPI.Repos;
 using FreeAgencyAuctionAPI.Services;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -50,11 +51,8 @@ namespace FreeAgencyAuctionAPI.OverUnders
             _adminAuthService = adminAuthService;
         }
 
-        // Mirrors ConfidenceController.DecodeUserParam.
-        private static string DecodeUserParam(string user)
-        {
-            return string.IsNullOrEmpty(user) ? user : System.Net.WebUtility.UrlDecode(user);
-        }
+        // Admin identity comes from the validated JWT; the legacy ?user= param is ignored.
+        private string CallerSub() => User.GetAuth0Sub();
 
         [HttpGet("pools/{poolId}/year/{year}/leagues/{league}/owners/{ownerId}/team-win-totals")]
         [Produces("application/json")]
@@ -115,8 +113,19 @@ namespace FreeAgencyAuctionAPI.OverUnders
         [Produces("application/json")]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
+        [Authorize]
         public async Task<IActionResult> UpsertTeamWinTotals([Path] int poolId, [Path] int ownerId, [FromBody] IEnumerable<OverUnderPickDTO> picks)
         {
+            // The path ownerId must be the caller's own owner row (any linked Auth0 identity).
+            var sub = CallerSub();
+            if (sub == null) return Unauthorized();
+            var callerOwnerId = await _db.Owners
+                .Where(o => o.authid == sub || o.Identities.Any(i => i.AuthId == sub))
+                .Select(o => (int?)o.Ownerid)
+                .FirstOrDefaultAsync();
+            if (callerOwnerId == null || callerOwnerId != ownerId)
+                return StatusCode(StatusCodes.Status403Forbidden, "you can only save your own picks");
+
             // Picks are only writable while the pool is still open. The UI hides the
             // submit button once a season starts, but nothing stopped a direct request
             // from rewriting a closed season's picks.
@@ -132,7 +141,7 @@ namespace FreeAgencyAuctionAPI.OverUnders
             {
                 var strayPicks = new List<OverUnderPick>();
                 var existingPicks = await _db.OverUnderPicks
-                    .Where(p => picks.Select(x => x.Id).Contains(p.Id))
+                    .Where(p => picks.Select(x => x.Id).Contains(p.Id) && p.PoolUser.OwnerId == ownerId)
                     .ToListAsync();
 
                 var existingPicksDict = existingPicks.ToDictionary(p => p.Id);
@@ -164,16 +173,20 @@ namespace FreeAgencyAuctionAPI.OverUnders
             {
                 newDbPicks = _mapper.Map<List<OverUnderPick>>(picks);
 
-                // Insert new pool user
+                // Reuse the owner's pool entry if one exists; otherwise create it.
                 if (ownerId != -1)
                 {
-                    var newPoolUser = new PoolUser
+                    var newPoolUser = await _db.PoolUsers.FirstOrDefaultAsync(u => u.PoolId == poolId && u.OwnerId == ownerId);
+                    if (newPoolUser == null)
                     {
-                        OwnerId = ownerId,
-                        PoolId = poolId
-                    };
-                    _db.PoolUsers.Add(newPoolUser);
-                    await _db.SaveChangesAsync(); // Save to generate the PoolUser ID
+                        newPoolUser = new PoolUser
+                        {
+                            OwnerId = ownerId,
+                            PoolId = poolId
+                        };
+                        _db.PoolUsers.Add(newPoolUser);
+                        await _db.SaveChangesAsync(); // Save to generate the PoolUser ID
+                    }
 
                     // Now set the UserId for OverUnderPick records
                     newDbPicks.ForEach(p =>
@@ -254,7 +267,7 @@ namespace FreeAgencyAuctionAPI.OverUnders
         [ProducesResponseType(StatusCodes.Status403Forbidden)]
         public async Task<IActionResult> GetUnpaidPoolUsers([Path] int poolId, [FromQuery] string user = "")
         {
-            user = DecodeUserParam(user);
+            user = CallerSub();
             var authResult = await _adminAuthService.AuthorizeAdminAsync(user);
             if (!authResult.IsAuthenticated)
                 return Unauthorized(new ErrorResponse("Authentication required."));
@@ -288,7 +301,7 @@ namespace FreeAgencyAuctionAPI.OverUnders
         [ProducesResponseType(StatusCodes.Status403Forbidden)]
         public async Task<IActionResult> MarkPoolUsersAsPaid([Path] int poolId, [FromBody] List<int> poolUserIds, [FromQuery] string user = "")
         {
-            user = DecodeUserParam(user);
+            user = CallerSub();
             var authResult = await _adminAuthService.AuthorizeAdminAsync(user);
             if (!authResult.IsAuthenticated)
                 return Unauthorized(new ErrorResponse("Authentication required."));

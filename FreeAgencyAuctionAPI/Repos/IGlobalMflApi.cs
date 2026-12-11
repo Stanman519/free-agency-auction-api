@@ -19,5 +19,9 @@ namespace FreeAgencyAuctionAPI.Repos
 
         [Get("{year}/export?TYPE=adp&PERIOD=ALL&FCOUNT=*&IS_PPR=1&IS_KEEPER=&IS_MOCK=-1&CUTOFF=&DETAILS=&JSON=1")]
         Task<AdpRoot> GetMflAdp([Path] int year);
+
+        // All players MFL knows for the year (no DETAILS → id/name/team/position only)
+        [Get("{year}/export?TYPE=players&JSON=1")]
+        Task<MflPlayerDetailsRoot> GetAllPlayers([Path] int year);
     }
 }

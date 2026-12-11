@@ -83,14 +83,71 @@ namespace FreeAgencyAuctionAPI
 
 
 
+        // The Auth0 user id must come from the validated JWT, not the request body —
+        // otherwise any logged-in caller could post someone else's sub and get their profile.
+        private bool BindSubFromToken(AuthUser user)
+        {
+            var sub = User.GetAuth0Sub();
+            if (sub == null || user == null) return false;
+            if (!string.IsNullOrEmpty(user.Sub) && user.Sub != sub)
+                _logger.LogWarning("Body sub {BodySub} does not match token sub {Sub}; using token sub", user.Sub, sub);
+            user.Sub = sub;
+            return true;
+        }
+
         // THESE ARE THE NEW CALLS TO SPLIT INTO
         [HttpPost("auth")]
-        public async Task<IActionResult> SynchronizeAuth0ToDbOwner([Body] AuthUser user, [Query] string leagueId)
+        public async Task<IActionResult> SynchronizeAuth0ToDbOwner([Body] AuthUser user, [Query] string leagueId, [FromQuery] bool createSeparate = false)
         {
+            if (!BindSubFromToken(user)) return Unauthorized();
             var hasLogin = !string.IsNullOrEmpty(user.Sub);
             if (!hasLogin) return new BadRequestResult();
-            return Ok(await _oService.SynchronizeAuthorizedUser(user));
+            try
+            {
+                return Ok(await _oService.SynchronizeAuthorizedUser(user, BearerToken(), createSeparate));
+            }
+            catch (LinkRequiredException e)
+            {
+                return LinkRequired(e);
+            }
         }
+
+        public class LinkIdentityBody
+        {
+            public string OtherAccessToken { get; set; }
+        }
+
+        // Caller proves control of BOTH logins: their own via this request's JWT, the other via a
+        // second access token obtained from a fresh login (popup). Then the profiles are linked/merged.
+        [HttpPost("link-identity")]
+        public async Task<IActionResult> LinkIdentity([FromBody] LinkIdentityBody body)
+        {
+            var sub = User.GetAuth0Sub();
+            if (sub == null) return Unauthorized();
+            if (string.IsNullOrWhiteSpace(body?.OtherAccessToken)) return BadRequest(new ErrorResponse("Missing other login."));
+            try
+            {
+                return Ok(await _oService.LinkIdentities(sub, BearerToken(), body.OtherAccessToken));
+            }
+            catch (ArgumentException e)
+            {
+                return BadRequest(new ErrorResponse(e.Message));
+            }
+        }
+
+        private string BearerToken()
+        {
+            var header = Request?.Headers?.Authorization.ToString() ?? "";
+            return header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? header.Substring(7).Trim() : null;
+        }
+
+        private IActionResult LinkRequired(LinkRequiredException e) =>
+            StatusCode(StatusCodes.Status409Conflict, new
+            {
+                code = "LINK_REQUIRED",
+                existingProvider = e.ExistingProvider,
+                friendlyMessage = "You already have a profile under another login."
+            });
 
         //get tag candidates
         [HttpGet("league/{leagueId}/owners/{leagueOwnerId}/mfl/{mflFranchiseId}/tag-candidates")]
@@ -212,6 +269,7 @@ namespace FreeAgencyAuctionAPI
             var dashboard = new LeagueDashboardDTO();
             OwnerDTO profile = null;
             int? chosenLeagueId = null;
+            if (!BindSubFromToken(user)) return Unauthorized();
             var hasLogin = !string.IsNullOrEmpty(user.Sub);
             var safeLeagueId = 0;
             var queryLeague = false;
@@ -222,7 +280,14 @@ namespace FreeAgencyAuctionAPI
             }
             if (!hasLogin) return new BadRequestResult();
 
-            profile = await _oService.SynchronizeAuthorizedUser(user);
+            try
+            {
+                profile = await _oService.SynchronizeAuthorizedUser(user, BearerToken(), false);
+            }
+            catch (LinkRequiredException e)
+            {
+                return LinkRequired(e);
+            }
             dashboard.Profile = profile;
 
             if (profile.Leagues.Any())

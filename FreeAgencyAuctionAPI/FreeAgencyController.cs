@@ -520,6 +520,16 @@ namespace FreeAgencyAuctionAPI
             return Ok(new { updated });
         }
 
+        // Daily via fanpools-cron-worker. Replaces AuctionPlayerDbLoader (ESPN scrape).
+        [AllowAnonymous]
+        [HttpPost("admin/sync-players")]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        public async Task<IActionResult> SyncPlayers([FromServices] IPlayerSyncService sync)
+        {
+            var result = await sync.SyncAsync();
+            return Ok(result);
+        }
+
         [HttpPost("admin/leagues/{leagueId}/extend-bids")]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]

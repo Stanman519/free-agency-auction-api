@@ -91,6 +91,13 @@ namespace FreeAgencyAuctionAPI
             services.AddSingleton(_ => streamFactory.GetUserClient());
             services.AddScoped<IPlayerService, PlayerService>();
             services.AddScoped<IHeadshotLoadingService, HeadshotLoadingService>();
+            services.AddSingleton<IPlayerIdCsvSource, DynastyProcessCsvSource>();
+            services.AddScoped<IPlayerSyncService, PlayerSyncService>();
+            services.AddHttpClient<IAuth0UserInfoClient, Auth0UserInfoClient>(c =>
+            {
+                c.BaseAddress = new System.Uri($"https://{Configuration["Auth0:Domain"]}/");
+                c.Timeout = System.TimeSpan.FromSeconds(10);
+            });
             services.AddScoped<IOwnerService, OwnerService>();
             services.AddScoped<IMflService, MflService>();
             services.AddScoped<IBidLotService, BidLotService>();
@@ -134,6 +141,11 @@ namespace FreeAgencyAuctionAPI
                 app.UseDeveloperExceptionPage();
             }
             app.UseCors("AllowSpecificOrigin");
+            if (!env.IsDevelopment())
+            {
+                // After CORS so error responses still carry CORS headers.
+                app.UseMiddleware<Filters.UnhandledExceptionMiddleware>();
+            }
             app.UseHttpsRedirection();
 
             app.UseRouting();

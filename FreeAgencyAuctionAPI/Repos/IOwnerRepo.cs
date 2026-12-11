@@ -24,6 +24,20 @@ namespace FreeAgencyAuctionAPI.Repos
         public Task MakeTestLeague();
         public Task<OwnerEntity> Register(OwnerEntity newUser);
         public Task<OwnerMergeResult> MergeOwners(int keepOwnerId, int dropOwnerId);
+        // --- duplicate-login detection / user-proved linking ---
+        public Task<int?> GetOwnerIdBySub(string sub);
+        public Task<string?> GetIdentityEmail(string sub);
+        public Task SetIdentityContact(string sub, string email, string provider);
+        public Task<DuplicateLoginMatch?> FindOtherOwnerByEmail(string email, int? excludeOwnerId);
+        public Task AddIdentity(int ownerId, string sub, string email, string provider);
+        // Bigger footprint = the profile to keep when two are linked.
+        public Task<(int Leagues, int Picks)> GetOwnerFootprint(int ownerId);
+    }
+
+    public class DuplicateLoginMatch
+    {
+        public int OwnerId { get; set; }
+        public string Provider { get; set; }
     }
 
     public class OwnerMergeResult
@@ -83,7 +97,6 @@ namespace FreeAgencyAuctionAPI.Repos
                     {
                         OwnerId = o.Ownerid,
                         Ownername = o.Ownername,
-                        Password = o.PasswordHash,
                         Premium = o.Premium ?? false,
                         DisplayName = o.Displayname,
                         Leagues = o.Leagueowners.Select(lo => new LeagueOwnerDTO
@@ -97,8 +110,6 @@ namespace FreeAgencyAuctionAPI.Repos
                             {
                                 LeagueId = lo.League.Mflid,
                                 Name = lo.League.Name,
-                                MflHash = lo.League.Mflhash,
-                                CommishCookie = lo.League.Commishcookie,
                                 FirstYear = lo.League.FirstYear,
                                 IsFranchiseTagSzn = lo.League.IsFranchiseTagSzn,
                                 IsBuyoutSzn = lo.League.IsBuyoutSzn,
@@ -274,6 +285,60 @@ namespace FreeAgencyAuctionAPI.Repos
             await _db.SaveChangesAsync();
 
             return await GetOwnerByAuthId(user.Sub);
+        }
+
+        public async Task<int?> GetOwnerIdBySub(string sub)
+        {
+            if (string.IsNullOrEmpty(sub)) return null;
+            return await _db.Owners
+                .Where(o => o.authid == sub || o.Identities.Any(i => i.AuthId == sub))
+                .Select(o => (int?)o.Ownerid)
+                .FirstOrDefaultAsync();
+        }
+
+        public async Task<string?> GetIdentityEmail(string sub) =>
+            await _db.OwnerIdentities.Where(i => i.AuthId == sub).Select(i => i.Email).FirstOrDefaultAsync();
+
+        public async Task SetIdentityContact(string sub, string email, string provider)
+        {
+            var identity = await _db.OwnerIdentities.FirstOrDefaultAsync(i => i.AuthId == sub);
+            if (identity == null) return;
+            identity.Email = (email ?? "").Trim().ToLowerInvariant();
+            identity.Provider = provider;
+            await _db.SaveChangesAsync();
+        }
+
+        public async Task<DuplicateLoginMatch?> FindOtherOwnerByEmail(string email, int? excludeOwnerId)
+        {
+            var e = (email ?? "").Trim().ToLowerInvariant();
+            if (e.Length == 0) return null;
+            return await _db.OwnerIdentities
+                .Where(i => i.Email == e && !i.Owner.istest && (excludeOwnerId == null || i.OwnerId != excludeOwnerId))
+                .OrderBy(i => i.Id)
+                .Select(i => new DuplicateLoginMatch { OwnerId = i.OwnerId, Provider = i.Provider })
+                .FirstOrDefaultAsync();
+        }
+
+        public async Task AddIdentity(int ownerId, string sub, string email, string provider)
+        {
+            if (await _db.OwnerIdentities.AnyAsync(i => i.AuthId == sub)) return;
+            _db.OwnerIdentities.Add(new OwnerIdentityEntity
+            {
+                OwnerId = ownerId,
+                AuthId = sub,
+                Email = (email ?? "").Trim().ToLowerInvariant(),
+                Provider = provider,
+                CreatedAt = DateTime.UtcNow
+            });
+            await _db.SaveChangesAsync();
+        }
+
+        public async Task<(int Leagues, int Picks)> GetOwnerFootprint(int ownerId)
+        {
+            var leagues = await _db.LeagueOwners.CountAsync(lo => lo.Ownerid == ownerId);
+            var picks = await _db.NflPicks.CountAsync(p => p.OwnerId == ownerId)
+                        + await _db.PoolUsers.CountAsync(p => p.OwnerId == ownerId);
+            return (leagues, picks);
         }
 
         // Adds the sub as an identity of this owner unless some owner already has it (unique on authid).

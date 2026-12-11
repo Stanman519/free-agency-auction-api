@@ -6,12 +6,12 @@ namespace FreeAgencyAuctionAPI.Services
 {
     public interface IConfidencePickValidationService
     {
-        ValidationResult ValidatePickSubmission(NflPickSubmission submission, int expectedMatchupCount, int expectedPropCount);
+        ValidationResult ValidatePickSubmission(NflPickSubmission submission, int expectedMatchupCount, int expectedPropCount, IReadOnlyCollection<int> expectedPoints = null);
     }
 
     public class ConfidencePickValidationService : IConfidencePickValidationService
     {
-        public ValidationResult ValidatePickSubmission(NflPickSubmission submission, int expectedMatchupCount, int expectedPropCount)
+        public ValidationResult ValidatePickSubmission(NflPickSubmission submission, int expectedMatchupCount, int expectedPropCount, IReadOnlyCollection<int> expectedPoints = null)
         {
             if (submission == null)
             {
@@ -68,16 +68,16 @@ namespace FreeAgencyAuctionAPI.Services
                 return ValidationResult.Failure("Duplicate point values detected. Each pick must have a unique point value.");
             }
 
-            // Check that points form a continuous sequence (no gaps)
-            // For example: [2,3,4,5] is valid, [1,2,4,5] is invalid (gap at 3)
-            var minPoint = points.First();
-            var maxPoint = points.Last();
-            var expectedRange = Enumerable.Range(minPoint, expectedMatchupCount).ToList();
-            
+            // Points must be exactly the round's scale (e.g. Wild Card 1-6, Divisional 4-7).
+            // Without an explicit scale, fall back to any gap-free run.
+            var expectedRange = expectedPoints != null && expectedPoints.Count == expectedMatchupCount
+                ? expectedPoints.OrderBy(p => p).ToList()
+                : Enumerable.Range(points.First(), expectedMatchupCount).ToList();
+
             if (!points.SequenceEqual(expectedRange))
             {
                 return ValidationResult.Failure(
-                    $"Points must be sequential with no gaps. Expected range from {minPoint} to {maxPoint} but got: {string.Join(", ", points)}.");
+                    $"Points must be {string.Join(", ", expectedRange)} but got: {string.Join(", ", points)}.");
             }
 
             // Validate all picks have a choice

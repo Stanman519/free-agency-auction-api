@@ -16,6 +16,9 @@ namespace FreeAgencyAuctionAPI.Models
         public int[] ConfidenceTitles { get; set; }
         public IEnumerable<PoolDTO> Pools {  get; set; }
         public IEnumerable<LeagueOwnerDTO> Leagues { get; set; }
+        // Set when another profile has a login with this login's email (e.g. "google-oauth2").
+        // The UI offers a user-proved link; nothing is merged automatically.
+        public string DuplicateLoginProvider { get; set; }
 
     }
 

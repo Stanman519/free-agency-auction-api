@@ -12,6 +12,11 @@ namespace FreeAgencyAuctionAPI.Models
         public int OwnerId { get; set; }
         public string AuthId { get; set; } = null!;
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+        // Email as reported by Auth0 /userinfo (server-side, not the client). Used ONLY to detect a
+        // likely duplicate profile and prompt a user-proved link — never to auto-link, since
+        // free-tier Auth0 password emails are unverified. "" = looked up, none available.
+        public string? Email { get; set; }
+        public string? Provider { get; set; }
         public virtual OwnerEntity Owner { get; set; } = null!;
     }
 }

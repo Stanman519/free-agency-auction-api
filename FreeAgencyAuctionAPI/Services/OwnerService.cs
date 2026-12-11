@@ -16,7 +16,12 @@ namespace FreeAgencyAuctionAPI.Services
     public interface IOwnerService
     {
         public Task UpdateCapSpaceForOwners(List<int> capSpace, int leagueId);
-        Task<OwnerDTO> SynchronizeAuthorizedUser(AuthUser user);
+        // accessToken: the caller's bearer token (used to read the trusted email from Auth0 /userinfo).
+        // createSeparate: the user chose "this isn't me" on the link prompt.
+        // Throws LinkRequiredException when a NEW login's email matches another profile.
+        Task<OwnerDTO> SynchronizeAuthorizedUser(AuthUser user, string accessToken, bool createSeparate);
+        // Links two Auth0 logins the caller has proven they control (merging profiles if both exist).
+        Task<OwnerDTO> LinkIdentities(string callerSub, string callerAccessToken, string otherAccessToken);
         Task<OwnerDTO> GetOwnerDTOByAuthUserSub(string userSub);
         public Task<List<OpposingFranchiseDTO>> GetAllOwners(int leaugeId);
         public Task<OwnerDTO> Login(OwnerDTO owner);
@@ -35,9 +40,11 @@ namespace FreeAgencyAuctionAPI.Services
         private readonly IMflApi _mfl;
         private readonly IGMBot _gm;
         private readonly IOptionsSnapshot<AppConfig> _options;
+        private readonly IAuth0UserInfoClient _userInfo;
 
-        public OwnerService(IMapper mapper, IOwnerRepo repo, IMessageClient messageClient, IUserClient userClient, IMflApi mfl, IGMBot gm, IOptionsSnapshot<AppConfig> options)
+        public OwnerService(IMapper mapper, IOwnerRepo repo, IMessageClient messageClient, IUserClient userClient, IMflApi mfl, IGMBot gm, IOptionsSnapshot<AppConfig> options, IAuth0UserInfoClient userInfo)
         {
+            _userInfo = userInfo;
             _mapper = mapper;
             _repo = repo;
             _messageClient = messageClient;
@@ -85,15 +92,38 @@ namespace FreeAgencyAuctionAPI.Services
         }
 
 
-        public async Task<OwnerDTO> SynchronizeAuthorizedUser(AuthUser user)
+        public static string ProviderOf(string sub) =>
+            string.IsNullOrEmpty(sub) || !sub.Contains('|') ? sub : sub.Substring(0, sub.IndexOf('|'));
+
+        // Trusted email for this login: cached on owneridentity, else fetched once from Auth0 /userinfo.
+        private async Task<string> GetTrustedEmail(string sub, string accessToken, bool cacheOnIdentity)
+        {
+            if (cacheOnIdentity)
+            {
+                var cached = await _repo.GetIdentityEmail(sub);
+                if (cached != null) return cached;
+            }
+            var info = await _userInfo.GetAsync(accessToken);
+            if (info == null || info.Sub != sub) return null;   // lookup failed: don't cache, retry next login
+            var email = (info.Email ?? "").Trim().ToLowerInvariant();
+            if (cacheOnIdentity) await _repo.SetIdentityContact(sub, email, ProviderOf(sub));
+            return email;
+        }
+
+        public async Task<OwnerDTO> SynchronizeAuthorizedUser(AuthUser user, string accessToken, bool createSeparate)
         {
             // Fast path: authid already linked
             var dto = await _repo.GetOwnerByAuthId(user.Sub);
             if (dto != null && dto.OwnerId > 0)
             {
+                var knownEmail = await GetTrustedEmail(user.Sub, accessToken, cacheOnIdentity: true);
+                if (!string.IsNullOrEmpty(knownEmail))
+                    dto.DuplicateLoginProvider = (await _repo.FindOtherOwnerByEmail(knownEmail, dto.OwnerId))?.Provider;
                 dto.StreamToken = await GetStreamToken(dto);
                 return dto;
             }
+
+            var email = await GetTrustedEmail(user.Sub, accessToken, cacheOnIdentity: false);
 
             // First Auth0 login for this user — try to match against existing owner rows
             // by walking MFL franchises across all leagues and matching on email/username/name.
@@ -131,14 +161,78 @@ namespace FreeAgencyAuctionAPI.Services
                 dto = await _repo.LinkExistingOwnerByMflFranchises(user, matchingFranchises);
             }
 
-            // No existing owner found → create a fresh row (+ new leagueowner rows for any matches)
+            // No existing owner found → before creating one, check whether this email already
+            // belongs to another profile. If so, ask the user to prove it (link) instead of
+            // silently creating a duplicate.
             if (dto == null || dto.OwnerId < 1)
             {
+                var existing = string.IsNullOrEmpty(email) ? null : await _repo.FindOtherOwnerByEmail(email, null);
+                if (existing != null && !createSeparate)
+                    throw new LinkRequiredException(existing.Provider);
+
                 dto = await _repo.AddOwnerAndRelatedLeagues(user, matchingFranchises);
+
+                if (existing != null)
+                {
+                    try
+                    {
+                        await _gm.NotifyMflError(new BotMessage(
+                            $"New profile {dto.OwnerId} created despite email match with owner {existing.OwnerId} (user chose 'not me'). Review for a possible dup.",
+                            string.Empty));
+                    }
+                    catch { /* alert is best-effort */ }
+                }
             }
 
+            if (email != null) await _repo.SetIdentityContact(user.Sub, email, ProviderOf(user.Sub));
             dto.StreamToken = await GetStreamToken(dto);
             return dto;
+        }
+
+        public async Task<OwnerDTO> LinkIdentities(string callerSub, string callerAccessToken, string otherAccessToken)
+        {
+            // The caller's sub comes from their validated JWT. The other token is proven by Auth0
+            // itself: /userinfo only answers for a live token, and tells us whose it is.
+            var other = await _userInfo.GetAsync(otherAccessToken);
+            if (other == null) throw new ArgumentException("Couldn't verify the other login. Try again.");
+            if (other.Sub == callerSub) throw new ArgumentException("Those are the same login.");
+
+            var callerOwner = await _repo.GetOwnerIdBySub(callerSub);
+            var otherOwner = await _repo.GetOwnerIdBySub(other.Sub);
+            var otherEmail = (other.Email ?? "").Trim().ToLowerInvariant();
+
+            if (callerOwner == null && otherOwner == null)
+                throw new ArgumentException("Neither login has a profile yet.");
+
+            if (callerOwner == null)
+            {
+                var callerEmail = await GetTrustedEmail(callerSub, callerAccessToken, cacheOnIdentity: false);
+                await _repo.AddIdentity(otherOwner!.Value, callerSub, callerEmail, ProviderOf(callerSub));
+            }
+            else if (otherOwner == null)
+            {
+                await _repo.AddIdentity(callerOwner.Value, other.Sub, otherEmail, ProviderOf(other.Sub));
+            }
+            else if (callerOwner != otherOwner)
+            {
+                var a = await _repo.GetOwnerFootprint(callerOwner.Value);
+                var b = await _repo.GetOwnerFootprint(otherOwner.Value);
+                // Keep the profile with league teams, then more picks, then the older one.
+                var keepCaller = a.Leagues != b.Leagues ? a.Leagues > b.Leagues
+                    : a.Picks != b.Picks ? a.Picks > b.Picks
+                    : callerOwner.Value < otherOwner.Value;
+                var keep = keepCaller ? callerOwner.Value : otherOwner.Value;
+                var drop = keepCaller ? otherOwner.Value : callerOwner.Value;
+                await _repo.MergeOwners(keep, drop);
+                try
+                {
+                    await _gm.NotifyMflError(new BotMessage($"Self-service link: merged owner {drop} into {keep}.", string.Empty));
+                }
+                catch { /* best-effort */ }
+            }
+
+            await _repo.SetIdentityContact(other.Sub, otherEmail, ProviderOf(other.Sub));
+            return await SynchronizeAuthorizedUser(new AuthUser { Sub = callerSub }, callerAccessToken, createSeparate: false);
         }
 
 
@@ -213,5 +307,18 @@ namespace FreeAgencyAuctionAPI.Services
                 { 
                     await _messageClient.SendMessageAsync("messaging","chat", "cap",$"{ownername} acquired {name} at ${salary}, {years} years.");
                 }*/
+    }
+}
+
+namespace FreeAgencyAuctionAPI.Services
+{
+    /// <summary>A new login's email matches an existing profile; the user must link or opt out.</summary>
+    public class LinkRequiredException : Exception
+    {
+        public string ExistingProvider { get; }
+        public LinkRequiredException(string existingProvider) : base("LINK_REQUIRED")
+        {
+            ExistingProvider = existingProvider;
+        }
     }
 }

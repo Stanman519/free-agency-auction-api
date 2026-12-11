@@ -344,6 +344,8 @@ namespace FreeAgencyAuctionAPI
                 entity.Property(e => e.OwnerId).HasColumnName("ownerid");
                 entity.Property(e => e.AuthId).IsRequired().HasColumnName("authid");
                 entity.Property(e => e.CreatedAt).HasColumnName("createdat");
+                entity.Property(e => e.Email).HasColumnName("email");
+                entity.Property(e => e.Provider).HasColumnName("provider");
                 entity.HasIndex(e => e.AuthId).IsUnique();
                 entity.HasOne(e => e.Owner).WithMany(o => o.Identities)
                     .HasForeignKey(e => e.OwnerId)

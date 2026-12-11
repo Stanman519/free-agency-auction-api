@@ -49,9 +49,25 @@ namespace FreeAgencyAuctionAPI.Tests.Controllers
                 OpenDate = DateTime.UtcNow.AddYears(-2),
                 StartDate = DateTime.UtcNow.AddYears(-2).AddDays(30)
             });
+            db.Owners.Add(new OwnerEntity { Ownerid = OwnerId, authid = OwnerSub, Displayname = "me", Avatar = "" });
+            db.Owners.Add(new OwnerEntity { Ownerid = OtherOwnerId, authid = "auth0|other", Displayname = "other", Avatar = "" });
             db.SaveChanges();
             return db;
         }
+
+        private const string OwnerSub = "auth0|owner42";
+        private const int OtherOwnerId = 43;
+
+        private static ControllerContext WithSub(string sub) => new()
+        {
+            HttpContext = new DefaultHttpContext
+            {
+                User = sub == null
+                    ? new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity())
+                    : new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+                        new[] { new System.Security.Claims.Claim("sub", sub) }, "Bearer"))
+            }
+        };
 
         // Use the app's real mapping profile — a mocked IMapper returns null and
         // the save path would NRE on it rather than exercising anything useful.
@@ -62,14 +78,43 @@ namespace FreeAgencyAuctionAPI.Tests.Controllers
         private OverUnderController BuildController(
             AuctionContext db,
             IAdminAuthorizationService adminAuthService = null,
-            IEspnApi espnApi = null)
+            IEspnApi espnApi = null,
+            string sub = OwnerSub)
         {
-            return new OverUnderController(
+            var c = new OverUnderController(
                 db,
                 BuildMapper(),
                 new Mock<ILogger<OverUnderController>>().Object,
                 espnApi ?? new Mock<IEspnApi>().Object,
                 adminAuthService ?? new Mock<IAdminAuthorizationService>().Object);
+            c.ControllerContext = WithSub(sub);
+            return c;
+        }
+
+        [Fact]
+        public async Task SavePicks_ForAnotherOwner_Forbidden()
+        {
+            var db = BuildDb(nameof(SavePicks_ForAnotherOwner_Forbidden));
+            var result = await BuildController(db).UpsertTeamWinTotals(OpenPoolId, OtherOwnerId, Picks(OpenPoolId));
+            Assert.Equal(403, Assert.IsType<ObjectResult>(result).StatusCode);
+            Assert.Empty(db.OverUnderPicks.ToList());
+        }
+
+        [Fact]
+        public async Task SavePicks_Unauthenticated_Unauthorized()
+        {
+            var db = BuildDb(nameof(SavePicks_Unauthenticated_Unauthorized));
+            var result = await BuildController(db, sub: null).UpsertTeamWinTotals(OpenPoolId, OwnerId, Picks(OpenPoolId));
+            Assert.IsType<UnauthorizedResult>(result);
+        }
+
+        [Fact]
+        public async Task SavePicks_SecondFreshSubmit_ReusesPoolUser()
+        {
+            var db = BuildDb(nameof(SavePicks_SecondFreshSubmit_ReusesPoolUser));
+            await BuildController(db).UpsertTeamWinTotals(OpenPoolId, OwnerId, Picks(OpenPoolId));
+            await BuildController(db).UpsertTeamWinTotals(OpenPoolId, OwnerId, Picks(OpenPoolId));
+            Assert.Single(db.PoolUsers.Where(u => u.PoolId == OpenPoolId && u.OwnerId == OwnerId).ToList());
         }
 
         private static List<OverUnderPickDTO> Picks(int poolId) => new()
@@ -127,6 +172,8 @@ namespace FreeAgencyAuctionAPI.Tests.Controllers
 
         private static void AddOwner(AuctionContext db, int ownerId, string authId = null, bool premium = false)
         {
+            // BuildDb seeds the caller (42) and another owner (43); don't double-add.
+            if (db.Owners.Local.Any(o => o.Ownerid == ownerId)) return;
             db.Owners.Add(new OwnerEntity
             {
                 Ownerid = ownerId,

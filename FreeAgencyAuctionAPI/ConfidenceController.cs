@@ -52,7 +52,18 @@
             // Anonymous (public demo) callers may only read the demo pool, which lives
             // under year -1. Authenticated users can read any year.
             private bool AnonymousMayNotRead(int year) =>
-                year != -1 && !(User.Identity?.IsAuthenticated ?? false);
+                year != -1 && !(User?.Identity?.IsAuthenticated ?? false);
+
+            // Caller identity comes from the validated JWT, never the client. The legacy
+            // ?user= param is still sent by the frontend; a mismatch is logged and ignored.
+            private string CallerSub(string userParam)
+            {
+                var sub = User.GetAuth0Sub();
+                var claimed = DecodeUserParam(userParam);
+                if (sub != null && !string.IsNullOrEmpty(claimed) && claimed != sub)
+                    _logger.LogWarning("?user= {Claimed} does not match token sub {Sub}; using token sub", claimed, sub);
+                return sub;
+            }
 
             // Helper method to decode user parameter
             private string DecodeUserParam(string user)
@@ -99,7 +110,7 @@
                 if (AnonymousMayNotRead(year)) return Unauthorized(new ErrorResponse("Login required."));
                 if (year == 0) year = DateTime.UtcNow.Year;
                 // Decode user parameter
-                user = DecodeUserParam(user);
+                user = CallerSub(user);
 
                 var dbMatchups = _db.NflTeamMatchups.Where(_ => _.Year == year).ToList();
                 if (!dbMatchups.Any())
@@ -110,10 +121,12 @@
                         Props = new List<PropDTO>()
                     });
                 }
-                var dbProps = _db.Props.Where(_ => _.Year == year).ToList();
-                var thisWeek = dbMatchups.GroupBy(m => m.Week).OrderByDescending(m => m.Key).FirstOrDefault()?.Select(_ => _mapper.Map<NflMatchupDTO>(_)).ToList();
-                var propsThisWeek = dbProps.GroupBy(p => p.Week).OrderByDescending(p => p.Key).FirstOrDefault()?.Select(p => _mapper.Map<PropDTO>(p)).ToList();
-                var props = dbProps.GroupBy(m => m.Week).OrderByDescending(m => m.Key).FirstOrDefault()?.Select(_ => _mapper.Map<PropDTO>(_)).ToList() ?? new List<PropDTO>();
+                // "This week" = highest week posted for the year; props follow the same week.
+                var currentWeek = dbMatchups.Max(m => m.Week);
+                var thisWeek = dbMatchups.Where(m => m.Week == currentWeek).Select(_ => _mapper.Map<NflMatchupDTO>(_)).ToList();
+                var props = _db.Props.Where(p => p.Year == year && p.Week == currentWeek).ToList()
+                    .Select(p => _mapper.Map<PropDTO>(p)).ToList();
+                var propsThisWeek = props;
 
                 if (!string.IsNullOrEmpty(user))
                 {
@@ -153,7 +166,7 @@
             public async Task<IActionResult> PostPickableMatchups([FromBody] List<NflMatchupDTO> matchups, [FromQuery] string user = "")
             {
                 // Decode user parameter
-                user = DecodeUserParam(user);
+                user = CallerSub(user);
 
                 // ADMIN AUTHENTICATION & AUTHORIZATION
                 var authResult = await _adminAuthService.AuthorizeAdminAsync(user);
@@ -206,7 +219,7 @@
             public async Task<IActionResult> PostPickableProps([FromBody] List<PropDTO> props, [FromQuery] string user = "")
             {
                 // Decode user parameter
-                user = DecodeUserParam(user);
+                user = CallerSub(user);
 
                 // ADMIN AUTHENTICATION & AUTHORIZATION
                 var authResult = await _adminAuthService.AuthorizeAdminAsync(user);
@@ -255,16 +268,21 @@
             [ProducesResponseType(StatusCodes.Status200OK)]
             [ProducesResponseType(StatusCodes.Status401Unauthorized)]
             [ProducesResponseType(StatusCodes.Status403Forbidden)]
-            public async Task<IActionResult> GetUnpaidOwners([FromQuery] string user = "")
+            public async Task<IActionResult> GetUnpaidOwners([FromQuery] string user = "", [FromQuery] int year = 0)
             {
-                user = DecodeUserParam(user);
+                if (year == 0) year = DateTime.UtcNow.Year;
+                user = CallerSub(user);
                 var authResult = await _adminAuthService.AuthorizeAdminAsync(user);
                 if (!authResult.IsAuthenticated)
                     return Unauthorized(new ErrorResponse("Authentication required."));
                 if (!authResult.IsAuthorized)
                     return StatusCode(StatusCodes.Status403Forbidden, new ErrorResponse("Admin privileges required for this action."));
 
-                var owners = await _db.Owners.Where(o => !o.istest && !o.ConfidencePaid).ToListAsync();
+                // Only entrants: owners with at least one pick in this year's pool.
+                var owners = await _db.Owners
+                    .Where(o => !o.istest && !o.ConfidencePaid
+                        && _db.NflPicks.Any(p => p.OwnerId == o.Ownerid && p.NflTeamMatchup.Year == year))
+                    .ToListAsync();
                 var ret = _mapper.Map<List<OwnerDTO>>(owners);
                 return Ok(ret);
             }
@@ -278,7 +296,7 @@
             public async Task<IActionResult> MarkOwnerAsPaid([FromBody] List<int> ownerIds, [FromQuery] string user = "")
             {
                 // Decode user parameter
-                user = DecodeUserParam(user);
+                user = CallerSub(user);
 
                 // ADMIN AUTHENTICATION & AUTHORIZATION
                 var authResult = await _adminAuthService.AuthorizeAdminAsync(user);
@@ -340,7 +358,7 @@
             public async Task<IActionResult> PostPropAnswer([FromRoute] int propId, [FromRoute] string winningOption, [FromQuery] string user = "")
             {
                 // Decode user parameter
-                user = DecodeUserParam(user);
+                user = CallerSub(user);
 
                 // ADMIN AUTHENTICATION & AUTHORIZATION
                 var authResult = await _adminAuthService.AuthorizeAdminAsync(user);
@@ -370,6 +388,11 @@
                 if (winningOption != "A" && winningOption != "B")
                 {
                     return BadRequest(new ErrorResponse("Winning option must be 'A' or 'B'."));
+                }
+
+                if (dbPropToUpdate.Pickable)
+                {
+                    return BadRequest(new ErrorResponse("Lock the prop before deciding a winner."));
                 }
 
                 try
@@ -402,19 +425,39 @@
             public async Task<IActionResult> GetCommunityStats(int year, int week)
             {
                 if (AnonymousMayNotRead(year)) return Unauthorized(new ErrorResponse("Login required."));
-                var allPicksThisWeek = _db.NflPicks.Where(p => p.NflTeamMatchup.Week == week && p.NflTeamMatchup.Year == year).ToList().GroupBy(p => p.MatchupId);
-                var isStillPickable = false;
 
-                var matchupStats = allPicksThisWeek.Select(mup =>
+                // Stats reveal everyone's picks, so they're hidden until the week is locked.
+                // The public demo pool (year -1) stays pickable by design and is exempt.
+                var weekStillPickable = year != -1 && await _db.NflTeamMatchups
+                    .AnyAsync(m => m.Year == year && m.Week == week && m.Pickable);
+                if (weekStillPickable)
+                {
+                    try
+                    {
+                        var who = User.GetAuth0Sub() ?? "anonymous";
+                        await _gm.NotifyMflError(new BotMessage($"Community stats requested before lock (year {year} week {week}) by {who}", string.Empty));
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Error sending early community-stats notification");
+                    }
+                    return BadRequest(new ErrorResponse("you are trying to access stats for matchups that are not yet locked."));
+                }
+
+                var allPicksThisWeek = await _db.NflPicks
+                    .Include(p => p.NflTeamMatchup)
+                    .Where(p => p.NflTeamMatchup.Week == week && p.NflTeamMatchup.Year == year)
+                    .ToListAsync();
+
+                var matchupStats = allPicksThisWeek.GroupBy(p => p.MatchupId).Select(mup =>
                 {
                     decimal count = 0;
                     decimal leftPicks = 0;
                     decimal rightPicks = 0;
                     decimal leftTotalPts = 0;
                     decimal rightTotalPts = 0;
-                    mup.ToList().ForEach(pick =>
+                    foreach (var pick in mup)
                     {
-                        if (pick.NflTeamMatchup.Pickable) isStillPickable = true;
                         count++;
                         if (pick.Choice == pick.NflTeamMatchup.Left)
                         {
@@ -426,7 +469,7 @@
                             rightPicks++;
                             rightTotalPts += pick.Points;
                         }
-                    });
+                    }
                     return new MatchupCommunityStats
                     {
                         MatchupId = mup.Key,
@@ -435,12 +478,7 @@
                         LAvg = Math.Round(leftPicks == 0 ? 0 : leftTotalPts / leftPicks, 1),
                         RAvg = Math.Round(rightPicks == 0 ? 0 : rightTotalPts / rightPicks, 1)
                     };
-                });
-                if (isStillPickable)
-                {
-                    await _gm.NotifyMflError(new BotMessage($"Someone is tryna cheat", string.Empty));
-                    return BadRequest(new ErrorResponse("you are trying to access stats for matchups that are not yet locked."));
-                }
+                }).ToList();
                 return Ok(matchupStats);
             }
 
@@ -454,7 +492,7 @@
             public async Task<IActionResult> PostRealMatchupWinner([FromRoute] int matchupId, [FromRoute] int winningTeamId, [FromQuery] string user = "")
             {
                 // Decode user parameter
-                user = DecodeUserParam(user);
+                user = CallerSub(user);
 
                 // ADMIN AUTHENTICATION & AUTHORIZATION
                 var authResult = await _adminAuthService.AuthorizeAdminAsync(user);
@@ -479,6 +517,11 @@
                 {
                     _logger.LogWarning("Matchup {MatchupId} not found", matchupId);
                     return NotFound(new ErrorResponse("Matchup not found."));
+                }
+
+                if (dbMatchupToUpdate.Pickable)
+                {
+                    return BadRequest(new ErrorResponse("Lock the matchup before deciding a winner."));
                 }
 
                 // Validate that the winning team is one of the teams in the matchup
@@ -520,7 +563,7 @@
             {
                 if (year == 0) year = DateTime.UtcNow.Year;
                 // Decode user parameter
-                user = DecodeUserParam(user);
+                user = CallerSub(user);
 
                 // ADMIN AUTHENTICATION & AUTHORIZATION
                 var authResult = await _adminAuthService.AuthorizeAdminAsync(user);
@@ -576,7 +619,7 @@
             public async Task<IActionResult> SaveOrOverwriteMyPicks([FromBody] NflPickSubmission pickSubmission, [FromQuery] string user = "")
             {
                 // Decode user parameter
-                user = DecodeUserParam(user);
+                user = CallerSub(user);
 
                 // AUTHENTICATION: Verify user is authenticated
                 if (string.IsNullOrEmpty(user))
@@ -602,20 +645,24 @@
                 var picks = pickSubmission.Picks;
                 var props = pickSubmission.Props ?? new List<PropPickDTO>();
 
-                // Get the matchup IDs to determine expected counts
+                // Identify the week from the submitted matchups, then require a pick for
+                // EVERY pickable matchup in that week (partial submissions are rejected).
                 var matchupIds = picks.Select(p => p.MatchupId).Distinct().ToList();
-                var pickableMatchups = await _db.NflTeamMatchups
+                var anySubmitted = await _db.NflTeamMatchups
                     .Where(m => matchupIds.Contains(m.Id) && m.Pickable)
-                    .ToListAsync();
+                    .Select(m => new { m.Year, m.Week })
+                    .FirstOrDefaultAsync();
 
-                if (!pickableMatchups.Any())
+                if (anySubmitted == null)
                 {
                     return BadRequest(new ErrorResponse("No pickable matchups found."));
                 }
 
-                // Get pickable props for this week/year
-                var year = pickableMatchups.First().Year;
-                var week = pickableMatchups.First().Week;
+                var year = anySubmitted.Year;
+                var week = anySubmitted.Week;
+                var pickableMatchups = await _db.NflTeamMatchups
+                    .Where(m => m.Year == year && m.Week == week && m.Pickable)
+                    .ToListAsync();
                 var pickableProps = await _db.Props
                     .Where(p => p.Year == year && p.Week == week && p.Pickable)
                     .ToListAsync();
@@ -624,7 +671,8 @@
                 var validationResult = _validationService.ValidatePickSubmission(
                     pickSubmission,
                     pickableMatchups.Count,
-                    pickableProps.Count
+                    pickableProps.Count,
+                    ConfidencePoints.Expected(week, pickableMatchups.Count)
                 );
 
                 if (!validationResult.IsValid)
@@ -656,6 +704,11 @@
                     }
                 }
 
+                if (props.Any(p => !pickableProps.Any(pp => pp.Id == p.PropId)))
+                {
+                    return BadRequest(new ErrorResponse("One or more props are not pickable this week."));
+                }
+
                 // USE TRANSACTION to prevent race conditions
                 using (var transaction = await _db.Database.BeginTransactionAsync())
                 {
@@ -683,6 +736,7 @@
                             .Where(p => propIds.Contains(p.PropId) && p.OwnerId == authenticatedOwner.Ownerid)
                             .ToListAsync();
 
+                        var isFirstSubmission = !existingPicks.Any();
                         if (existingPicks.Any())
                         {
                             // UPDATE existing picks
@@ -735,13 +789,6 @@
                                 var propEntities = _mapper.Map<List<ExtraPick>>(props);
                                 await _db.ExtraPicks.AddRangeAsync(propEntities);
                             }
-                            try
-                            {
-                                await _gm.NotifyMflError(new BotMessage($"User {authenticatedOwner.Displayname} ({authenticatedOwner.Ownerid}) submitted their confidence picks.", String.Empty));
-                            } catch (Exception ex)
-                            {
-                                _logger.LogError(ex, "Error sending notification for pick submission by user {User}", user);
-                            }
                         }
 
                         // Save all changes
@@ -749,6 +796,18 @@
 
                         // Commit transaction
                         await transaction.CommitAsync();
+
+                        if (isFirstSubmission)
+                        {
+                            try
+                            {
+                                await _gm.NotifyMflError(new BotMessage($"User {authenticatedOwner.Displayname} ({authenticatedOwner.Ownerid}) submitted their confidence picks.", String.Empty));
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogError(ex, "Error sending notification for pick submission by user {User}", user);
+                            }
+                        }
 
                         _logger.LogInformation("Successfully saved picks for user {User}, owner {OwnerId}", user, authenticatedOwner.Ownerid);
                         return Ok(new { message = "Picks saved successfully" });
@@ -783,13 +842,18 @@
             [Produces("application/json")]
             [ProducesResponseType(StatusCodes.Status200OK)]
             [ProducesResponseType(StatusCodes.Status400BadRequest)]
-            public async Task<IActionResult> GetCurrentPoolResults([Query] int year = 2023)
+            public async Task<IActionResult> GetCurrentPoolResults([FromQuery] int year = 0)
             {
+                if (year == 0) year = DateTime.UtcNow.Year;
                 if (AnonymousMayNotRead(year)) return Unauthorized(new ErrorResponse("Login required."));
-                var extraPts = _db.ExtraPicks.Where(_ => _.Prop.Year == year).GroupBy(_ => _.OwnerId).ToList();
-                var results = _db.NflPicks.Where(_ => _.NflTeamMatchup.Year == year)
-                    .GroupBy(_ => _.OwnerId)
+                var extraPts = _db.ExtraPicks.Include(_ => _.Prop).Where(_ => _.Prop.Year == year).ToList().GroupBy(_ => _.OwnerId).ToList();
+                var results = _db.NflPicks
+                    .Include(_ => _.NflTeamMatchup)
+                    .Include(_ => _.Owner)
+                    .Include(_ => _.ChosenTeam)
+                    .Where(_ => _.NflTeamMatchup.Year == year)
                     .ToList()
+                    .GroupBy(_ => _.OwnerId)
                     .Select(_ => new ConfidencePlayerResult
                     {
                         PickSubmitted = _.Any(p => p.NflTeamMatchup.Pickable),
@@ -904,7 +968,7 @@
             public async Task<IActionResult> SetCurrentGame([FromRoute] int matchupId, [FromQuery] string user = "")
             {
                 // Decode user parameter
-                user = DecodeUserParam(user);
+                user = CallerSub(user);
 
                 // ADMIN AUTHENTICATION & AUTHORIZATION
                 var authResult = await _adminAuthService.AuthorizeAdminAsync(user);
@@ -937,7 +1001,7 @@
                         }
 
                         // Set all other matchups to false
-                        var allMatchups = await _db.NflTeamMatchups.ToListAsync();
+                        var allMatchups = await _db.NflTeamMatchups.Where(m => m.Year == matchupToSetCurrent.Year).ToListAsync();
                         allMatchups.ForEach(m => m.IsCurrentGame = false);
 
                         // Set the selected matchup as the current game
