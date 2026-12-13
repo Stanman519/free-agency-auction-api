@@ -143,6 +143,49 @@ namespace FreeAgencyAuctionAPI.Tests.Repos
         }
 
         [Fact]
+        public async Task Merge_BothInSameDraftPool_Throws_AndChangesNothing()
+        {
+            using var db = NewDb(nameof(Merge_BothInSameDraftPool_Throws_AndChangesNothing));
+            var keep = await SeedOwner(db, GoogleSub);
+            var drop = await SeedOwner(db, PasswordSub, franchiseId: 2);
+            db.Pools.Add(new Pool { Id = 7, Type = "all-sport-draft", Name = "d", Year = 2027 });
+            db.DraftContests.Add(new global::FreeAgencyAuctionAPI.MultiSportDraft.DraftContest { PoolId = 7, JoinCode = "x" });
+            db.PoolUsers.AddRange(
+                new PoolUser { Id = 100, PoolId = 7, OwnerId = keep.Ownerid },
+                new PoolUser { Id = 200, PoolId = 7, OwnerId = drop.Ownerid });
+            await db.SaveChangesAsync();
+
+            var ex = await Assert.ThrowsAsync<System.ArgumentException>(() => BuildRepo(db).MergeOwners(keep.Ownerid, drop.Ownerid));
+            Assert.Contains("7", ex.Message);
+            Assert.Equal(2, await db.Owners.CountAsync());
+            Assert.Equal(2, await db.PoolUsers.CountAsync());
+        }
+
+        [Fact]
+        public async Task Merge_RepointsDraftProxyPicksAndAuditActor_MovesDraftSeat()
+        {
+            using var db = NewDb(nameof(Merge_RepointsDraftProxyPicksAndAuditActor_MovesDraftSeat));
+            var keep = await SeedOwner(db, GoogleSub);
+            var drop = await SeedOwner(db, PasswordSub, franchiseId: 2);
+            db.Pools.Add(new Pool { Id = 7, Type = "all-sport-draft", Name = "d", Year = 2027 });
+            db.DraftContests.Add(new global::FreeAgencyAuctionAPI.MultiSportDraft.DraftContest { PoolId = 7, JoinCode = "x" });
+            db.PoolUsers.Add(new PoolUser { Id = 200, PoolId = 7, OwnerId = drop.Ownerid, DraftSlot = 3, IsCommissioner = true });
+            db.DraftPicks.Add(new global::FreeAgencyAuctionAPI.MultiSportDraft.DraftPick { Id = 1, PoolId = 7, PoolUserId = 200, MadeByOwnerId = drop.Ownerid });
+            db.GameAuditLogs.Add(new global::FreeAgencyAuctionAPI.MultiSportDraft.GameAuditLog { Id = 1, PoolId = 7, ActorOwnerId = drop.Ownerid, Action = "draft.pick" });
+            await db.SaveChangesAsync();
+
+            var result = await BuildRepo(db).MergeOwners(keep.Ownerid, drop.Ownerid);
+
+            Assert.Equal(1, result.PoolUsersMoved);
+            var pu = await db.PoolUsers.SingleAsync();
+            Assert.Equal(keep.Ownerid, pu.OwnerId);
+            Assert.Equal(3, pu.DraftSlot);
+            Assert.True(pu.IsCommissioner);
+            Assert.Equal(keep.Ownerid, (await db.DraftPicks.SingleAsync()).MadeByOwnerId);
+            Assert.Equal(keep.Ownerid, (await db.GameAuditLogs.SingleAsync()).ActorOwnerId);
+        }
+
+        [Fact]
         public async Task Merge_SameOwner_Throws_UnknownOwner_Throws()
         {
             using var db = NewDb(nameof(Merge_SameOwner_Throws_UnknownOwner_Throws));

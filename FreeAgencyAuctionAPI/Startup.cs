@@ -1,4 +1,5 @@
 using FreeAgencyAuctionAPI.Hub;
+using FreeAgencyAuctionAPI.MultiSportDraft;
 using FreeAgencyAuctionAPI.Repos;
 using FreeAgencyAuctionAPI.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -116,6 +117,15 @@ namespace FreeAgencyAuctionAPI
             services.AddSingleton<IWinProcessorService, WinProcessorService>();
             services.AddHostedService<WinProcessorBackgroundService>();
 
+            // All-Sport Draft (docs/all-sport-draft-plan.md)
+            services.AddScoped<IMsdNotifier, MsdNotifier>();
+            services.AddScoped<IMsdDraftService, MsdDraftService>();
+            services.AddScoped<IMsdPoolService, MsdPoolService>();
+            services.AddScoped<IMsdResultsService, MsdResultsService>();
+            services.AddSingleton<DraftClockScheduler>();
+            services.AddSingleton<IDraftClockScheduler>(sp => sp.GetRequiredService<DraftClockScheduler>());
+            services.AddHostedService<DraftClockBackgroundService>();
+
             services.AddDbContext<AuctionContext>(
                 options =>
                 {
@@ -162,6 +172,7 @@ namespace FreeAgencyAuctionAPI
             {
                 endpoints.MapControllers();
                 endpoints.MapHub<AuctionHub>("/auction-hub");
+                endpoints.MapHub<DraftHub>("/draft-hub");
             });
 
 

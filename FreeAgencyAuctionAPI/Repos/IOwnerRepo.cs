@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -134,7 +134,8 @@ namespace FreeAgencyAuctionAPI.Repos
                     var poolsImInByPoolId = myPoolUserIds.ToDictionary(x => x.PoolId, x => x.Id);
 
                     var activePools = await _db.Pools.AsNoTracking()
-                        .Where(p => (p.OpenDate <= currentDate && p.StartDate >= currentDate) || poolsImInByPoolId.Keys.Contains(p.Id))
+                        // Draft pools are private (invite code); only list them for members.
+                        .Where(p => (p.OpenDate <= currentDate && p.StartDate >= currentDate && p.Type != global::FreeAgencyAuctionAPI.MultiSportDraft.MsdConstants.PoolType) || poolsImInByPoolId.Keys.Contains(p.Id))
                         .Select(p => new
                         {
                             p.Id,
@@ -360,6 +361,16 @@ namespace FreeAgencyAuctionAPI.Repos
                 ?? throw new KeyNotFoundException($"owner {dropOwnerId} not found");
             var result = new OwnerMergeResult();
 
+            // draft pools: picks hang off pooluser.Id, so two members of one draft can't be folded into one seat
+            var keepPoolIds = await _db.PoolUsers.Where(pu => pu.OwnerId == keepOwnerId).Select(pu => pu.PoolId).ToListAsync();
+            var sharedDraftPools = await _db.PoolUsers
+                .Where(pu => pu.OwnerId == dropOwnerId && keepPoolIds.Contains(pu.PoolId))
+                .Where(pu => _db.DraftContests.Any(c => c.PoolId == pu.PoolId))
+                .Select(pu => pu.PoolId).ToListAsync();
+            if (sharedDraftPools.Count > 0)
+                throw new ArgumentException(
+                    $"both owners are members of draft pool(s) {string.Join(",", sharedDraftPools)}; remove or replace one first");
+
             // identities (+ drop's legacy authid if it never made it into the table)
             var knownSubs = keep.Identities.Select(i => i.AuthId).Concat(drop.Identities.Select(i => i.AuthId)).ToHashSet();
             foreach (var identity in drop.Identities.ToList())
@@ -443,6 +454,8 @@ namespace FreeAgencyAuctionAPI.Repos
             // loose ends keyed straight on ownerid
             foreach (var q in await _db.OwnerQuotes.Where(q => q.Ownerid == dropOwnerId).ToListAsync()) q.Ownerid = keepOwnerId;
             foreach (var sg in await _db.Suggestions.Where(sg => sg.Ownerid == dropOwnerId).ToListAsync()) sg.Ownerid = keepOwnerId;
+            foreach (var dp in await _db.DraftPicks.Where(p => p.MadeByOwnerId == dropOwnerId).ToListAsync()) dp.MadeByOwnerId = keepOwnerId;
+            foreach (var a in await _db.GameAuditLogs.Where(a => a.ActorOwnerId == dropOwnerId).ToListAsync()) a.ActorOwnerId = keepOwnerId;
 
             _db.Owners.Remove(drop);
             await _db.SaveChangesAsync();

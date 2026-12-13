@@ -49,6 +49,8 @@ alter table prop    add column poolid int references pool(id);
 
 ## Phase C: Omnifantasy (draft teams across sports, scored by postseason finish)
 
+> **Superseded by [all-sport-draft-plan.md](all-sport-draft-plan.md)** (results are shared across contests, scoring tables are data, plus golf tie math and commissioner tools). The research notes below are kept for reference.
+
 Researched 2026-12-11 from the [official rules](https://omni-fantasy.firebaseapp.com/Rules.html), the [2025 Substack rules](https://omnifantasyleague.substack.com/p/omnifantasy-2024-rules) and [Ben Gretch's setup guide](https://bengretch.substack.com/p/how-to-create-your-own-omnifantasy). It is **not** a player-roster fantasy game. It's a futures draft:
 
 - **Draft:** a snake draft of *teams* (for golf and tennis, *individuals*) across about 13-16 events. Every drafter needs at least 1 pick per event. Extra "flex" rounds (typically 5) can go to any event. A pick is illegal if it leaves you more unfilled events than picks remaining, or if it blocks another drafter from filling their minimums (e.g. 12 WNBA teams with 10 drafters means only 2 WNBA flex picks in the whole draft).

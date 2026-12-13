@@ -1,0 +1,442 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using FreeAgencyAuctionAPI.Models;
+using FreeAgencyAuctionAPI.MultiSportDraft;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using Xunit;
+
+namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
+{
+    /// <summary>Service flow on the InMemory provider (no row locks / unique indexes — those are verified on a Neon branch).</summary>
+    public class MsdServiceTests
+    {
+        private const int Admin = 1, Bob = 2, Cat = 3, Dan = 4;
+        private const int Year = 2027;
+
+        private sealed class Harness
+        {
+            public AuctionContext Db = null!;
+            public Mock<IMsdNotifier> Notifier = new();
+            public DraftClockScheduler Clock = new();
+            public DateTime Now = new(2027, 2, 15, 15, 0, 0, DateTimeKind.Utc);
+            public MsdDraftService Draft = null!;
+            public MsdPoolService Pools = null!;
+            public MsdResultsService Results = null!;
+            public int BigSeason, SmallSeason, GolfSeason, BigLeague = 1, SmallLeague = 2, GolfLeague = 3;
+            public MsdActor A(int owner) => new(owner, owner == Admin);
+        }
+
+        private static Harness Build(string name, int bigTeams = 8, int smallTeams = 3)
+        {
+            var h = new Harness();
+            h.Db = new AuctionContext(new DbContextOptionsBuilder<AuctionContext>().UseInMemoryDatabase(name).Options);
+            var db = h.Db;
+            foreach (var (id, n) in new[] { (Admin, "admin"), (Bob, "bob"), (Cat, "cat"), (Dan, "dan") })
+                db.Owners.Add(new OwnerEntity { Ownerid = id, Displayname = n, authid = $"auth0|{n}", Avatar = "", Premium = id == Admin });
+
+            db.SportLeagues.AddRange(
+                new SportLeague { Id = 1, Code = "BIG", Name = "Big", ScoringMethod = "bracket", SortOrder = 1 },
+                new SportLeague { Id = 2, Code = "SML", Name = "Small", ScoringMethod = "bracket", SortOrder = 2 },
+                new SportLeague { Id = 3, Code = "GOLF", Name = "Golf", CompetitorType = "individual", ScoringMethod = "aggregate-events", SortOrder = 3 });
+            db.ScoringTables.Add(new ScoringTable { Id = 1, Name = "Standard", Kind = "placement" });
+            db.ScoringTables.Add(new ScoringTable { Id = 2, Name = "Golf", Kind = "subpoints" });
+            foreach (var kv in Tables.Standard) db.ScoringTablePlaces.Add(new ScoringTablePlace { ScoringTableId = 1, Place = kv.Key, Points = kv.Value });
+            foreach (var kv in Tables.GolfSub) db.ScoringTablePlaces.Add(new ScoringTablePlace { ScoringTableId = 2, Place = kv.Key, Points = kv.Value });
+
+            h.BigSeason = 10; h.SmallSeason = 20; h.GolfSeason = 30;
+            db.SportSeasons.AddRange(
+                new SportSeason { Id = 10, SportLeagueId = 1, Label = "2027" },
+                new SportSeason { Id = 20, SportLeagueId = 2, Label = "2027" },
+                new SportSeason { Id = 30, SportLeagueId = 3, Label = "2027", SubPointTableId = 2 });
+            void Comp(int id, int league, int season, int? rank)
+            {
+                db.Competitors.Add(new Competitor { Id = id, SportLeagueId = league, Name = $"C{id}" });
+                db.SeasonCompetitors.Add(new SeasonCompetitor { SeasonId = season, CompetitorId = id, DefaultRank = rank });
+            }
+            for (var i = 1; i <= bigTeams; i++) Comp(100 + i, 1, 10, i);
+            for (var i = 1; i <= smallTeams; i++) Comp(200 + i, 2, 20, i);
+            for (var i = 1; i <= 10; i++) Comp(300 + i, 3, 30, i);
+            db.SeasonRounds.AddRange(
+                new SeasonRound { Id = 1, SeasonId = 10, Code = "F", Name = "Final", RoundOrder = 1, PlaceFrom = 2, PlaceTo = 2 },
+                new SeasonRound { Id = 2, SeasonId = 10, Code = "SF", Name = "Semis", RoundOrder = 2, PlaceFrom = 3, PlaceTo = 4 });
+            db.SeasonEvents.AddRange(
+                new SeasonEvent { Id = 1, SeasonId = 30, Name = "Masters", EventOrder = 1 },
+                new SeasonEvent { Id = 2, SeasonId = 30, Name = "PGA", EventOrder = 2 });
+            db.ContestYearTemplates.AddRange(
+                new ContestYearTemplate { Year = Year, SportLeagueId = 1, SeasonId = 10 },
+                new ContestYearTemplate { Year = Year, SportLeagueId = 2, SeasonId = 20 },
+                new ContestYearTemplate { Year = Year, SportLeagueId = 3, SeasonId = 30 });
+            db.SaveChanges();
+
+            h.Draft = new MsdDraftService(db, h.Notifier.Object, NullLogger<MsdDraftService>.Instance, () => h.Now, h.Clock);
+            h.Pools = new MsdPoolService(db, h.Notifier.Object);
+            h.Results = new MsdResultsService(db, h.Notifier.Object, NullLogger<MsdResultsService>.Instance);
+            return h;
+        }
+
+        private static async Task<int> CreateStartedPool(Harness h, int rounds = 4)
+        {
+            var created = await h.Pools.Create(h.A(Admin), new CreatePoolRequest { Name = "Friends", Year = Year, Rounds = rounds });
+            Assert.True(created.Ok, created.Error);
+            var poolId = h.Db.DraftContests.Single().PoolId;
+            var code = h.Db.DraftContests.Single().JoinCode;
+            Assert.True((await h.Pools.Join(h.A(Bob), code)).Ok);
+            Assert.True((await h.Pools.Join(h.A(Cat), code.ToLower())).Ok);
+            var ids = h.Db.PoolUsers.Where(p => p.PoolId == poolId).OrderBy(p => p.OwnerId).Select(p => p.Id).ToList(); // admin, bob, cat
+            Assert.True((await h.Draft.SetOrder(poolId, h.A(Admin), new SetOrderRequest { PoolUserIds = ids })).Ok);
+            var start = await h.Draft.Start(poolId, h.A(Admin));
+            Assert.True(start.Ok, start.Error);
+            return poolId;
+        }
+
+        private static DraftStateDto State(Harness h, int poolId, int viewer = Admin) =>
+            (DraftStateDto)h.Draft.GetState(poolId, h.A(viewer)).Result.Data!;
+
+        [Fact]
+        public async Task Create_requires_admin_and_template()
+        {
+            var h = Build(nameof(Create_requires_admin_and_template));
+            Assert.Equal(403, (await h.Pools.Create(h.A(Bob), new CreatePoolRequest { Name = "x", Year = Year })).Status);
+            Assert.Equal(400, (await h.Pools.Create(h.A(Admin), new CreatePoolRequest { Name = "x", Year = 1999 })).Status);
+            var ok = await h.Pools.Create(h.A(Admin), new CreatePoolRequest { Name = "x", Year = Year });
+            Assert.True(ok.Ok);
+            Assert.Equal(3, h.Db.DraftContestSeasons.Count());
+            Assert.True(h.Db.PoolUsers.Single().IsCommissioner);
+        }
+
+        [Fact]
+        public async Task Join_caps_members_at_smallest_field()
+        {
+            var h = Build(nameof(Join_caps_members_at_smallest_field), smallTeams: 2);
+            await h.Pools.Create(h.A(Admin), new CreatePoolRequest { Name = "x", Year = Year });
+            var code = h.Db.DraftContests.Single().JoinCode;
+            Assert.True((await h.Pools.Join(h.A(Bob), code)).Ok);
+            Assert.Equal(409, (await h.Pools.Join(h.A(Cat), code)).Status);
+            Assert.True((await h.Pools.Join(h.A(Bob), code)).Ok); // idempotent for existing members
+            Assert.Equal(404, (await h.Pools.Join(h.A(Dan), "NOPE")).Status);
+        }
+
+        [Fact]
+        public async Task Every_clock_start_schedules_the_clock_worker()
+        {
+            var h = Build(nameof(Every_clock_start_schedules_the_clock_worker));
+            var poolId = await CreateStartedPool(h);
+            DateTime Expires() => DateTime.SpecifyKind(h.Db.DraftContests.Single().ClockExpiresAt!.Value, DateTimeKind.Utc);
+            Assert.Equal(Expires(), h.Clock.Peek().Next); // start
+
+            h.Clock.Take(); h.Now = h.Now.AddHours(1);
+            Assert.True((await h.Draft.MakePick(poolId, h.A(Admin), new MakePickRequest { OverallPick = 1, CompetitorId = 101 })).Ok);
+            Assert.Equal(Expires(), h.Clock.Peek().Next); // manual pick
+
+            h.Clock.Take();
+            Assert.True((await h.Draft.Pause(poolId, h.A(Admin))).Ok);
+            Assert.Null(h.Clock.Peek().Next); // paused: nothing to wake for
+
+            Assert.True((await h.Draft.Resume(poolId, h.A(Admin))).Ok);
+            Assert.Equal(Expires(), h.Clock.Peek().Next); // resume
+
+            h.Clock.Take(); h.Now = Expires().AddSeconds(1);
+            Assert.True(await h.Draft.AutopickIfExpired(poolId, h.Now));
+            Assert.Equal(Expires(), h.Clock.Peek().Next); // autopick chains to the next pick
+
+            h.Clock.Take();
+            Assert.True((await h.Draft.Undo(poolId, h.A(Admin))).Ok);
+            Assert.Equal(Expires(), h.Clock.Peek().Next); // undo
+        }
+
+        [Fact]
+        public async Task Start_requires_order()
+        {
+            var h = Build(nameof(Start_requires_order));
+            await h.Pools.Create(h.A(Admin), new CreatePoolRequest { Name = "x", Year = Year, Rounds = 4 });
+            var poolId = h.Db.DraftContests.Single().PoolId;
+            var r = await h.Draft.Start(poolId, h.A(Admin));
+            Assert.Equal(400, r.Status);
+            Assert.Contains("order", r.Error);
+        }
+
+        [Fact]
+        public async Task Picks_follow_snake_and_turn_rules()
+        {
+            var h = Build(nameof(Picks_follow_snake_and_turn_rules));
+            var poolId = await CreateStartedPool(h);
+            var s = State(h, poolId);
+            Assert.Equal("drafting", s.Status);
+            Assert.Equal(h.Now.AddHours(12), s.ClockExpiresAt);
+
+            // Bob can't pick on admin's turn; stale pick number is a conflict.
+            Assert.Equal(403, (await h.Draft.MakePick(poolId, h.A(Bob), new MakePickRequest { OverallPick = 1, CompetitorId = 101 })).Status);
+            // Admin is also commissioner, so picking on own turn is a normal pick.
+            Assert.True((await h.Draft.MakePick(poolId, h.A(Admin), new MakePickRequest { OverallPick = 1, CompetitorId = 101 })).Ok);
+            Assert.Equal(409, (await h.Draft.MakePick(poolId, h.A(Bob), new MakePickRequest { OverallPick = 1, CompetitorId = 102 })).Status);
+            // Already drafted.
+            Assert.Equal(400, (await h.Draft.MakePick(poolId, h.A(Bob), new MakePickRequest { OverallPick = 2, CompetitorId = 101 })).Status);
+            Assert.True((await h.Draft.MakePick(poolId, h.A(Bob), new MakePickRequest { OverallPick = 2, CompetitorId = 102 })).Ok);
+            Assert.True((await h.Draft.MakePick(poolId, h.A(Cat), new MakePickRequest { OverallPick = 3, CompetitorId = 103 })).Ok);
+            // Round 2 snakes: Cat again.
+            Assert.Equal(h.Db.PoolUsers.Single(p => p.OwnerId == Cat).Id, State(h, poolId).OnTheClockPoolUserId);
+            h.Notifier.Verify(n => n.DraftChanged(poolId), Times.AtLeast(3));
+        }
+
+        [Fact]
+        public async Task Small_league_flex_is_blocked_by_rule_two()
+        {
+            var h = Build(nameof(Small_league_flex_is_blocked_by_rule_two), smallTeams: 3);
+            var poolId = await CreateStartedPool(h);
+            await h.Draft.MakePick(poolId, h.A(Admin), new MakePickRequest { OverallPick = 1, CompetitorId = 201 });
+            await h.Draft.MakePick(poolId, h.A(Bob), new MakePickRequest { OverallPick = 2, CompetitorId = 101 });
+            await h.Draft.MakePick(poolId, h.A(Cat), new MakePickRequest { OverallPick = 3, CompetitorId = 102 });
+            await h.Draft.MakePick(poolId, h.A(Cat), new MakePickRequest { OverallPick = 4, CompetitorId = 103 });
+            await h.Draft.MakePick(poolId, h.A(Bob), new MakePickRequest { OverallPick = 5, CompetitorId = 104 });
+            // Admin already has a small team; 2 left, Bob and Cat still need one each.
+            var r = await h.Draft.MakePick(poolId, h.A(Admin), new MakePickRequest { OverallPick = 6, CompetitorId = 202 });
+            Assert.Equal(400, r.Status);
+            Assert.Contains(State(h, poolId).OnClockLegality, kv => kv.Key == h.SmallLeague && kv.Value != null);
+        }
+
+        [Fact]
+        public async Task Commissioner_pick_for_member_undo_pause_resume()
+        {
+            var h = Build(nameof(Commissioner_pick_for_member_undo_pause_resume));
+            var poolId = await CreateStartedPool(h);
+            await h.Draft.MakePick(poolId, h.A(Admin), new MakePickRequest { OverallPick = 1, CompetitorId = 101 });
+
+            // Admin (commish) picks for Bob.
+            Assert.True((await h.Draft.MakePick(poolId, h.A(Admin), new MakePickRequest { OverallPick = 2, CompetitorId = 102 })).Ok);
+            var pick2 = h.Db.DraftPicks.Single(p => p.OverallPick == 2);
+            Assert.Equal(Admin, pick2.MadeByOwnerId);
+            Assert.Equal(h.Db.PoolUsers.Single(p => p.OwnerId == Bob).Id, pick2.PoolUserId);
+
+            // Non-commish can't undo; commish can.
+            Assert.Equal(403, (await h.Draft.Undo(poolId, h.A(Bob))).Status);
+            Assert.True((await h.Draft.Undo(poolId, h.A(Admin))).Ok);
+            Assert.Equal(2, State(h, poolId).CurrentPick);
+            Assert.False(h.Db.DraftPicks.Any(p => p.OverallPick == 2));
+
+            // Pause keeps remaining time; resume restores it.
+            h.Now = h.Now.AddHours(2);
+            Assert.True((await h.Draft.Pause(poolId, h.A(Admin))).Ok);
+            Assert.Equal(10 * 3600, State(h, poolId).PausedRemainingSec);
+            Assert.Equal(409, (await h.Draft.MakePick(poolId, h.A(Bob), new MakePickRequest { OverallPick = 2, CompetitorId = 102 })).Status);
+            h.Now = h.Now.AddDays(1);
+            Assert.True((await h.Draft.Resume(poolId, h.A(Admin))).Ok);
+            Assert.Equal(h.Now.AddHours(10), State(h, poolId).ClockExpiresAt);
+            Assert.Contains(h.Db.GameAuditLogs, a => a.Action == "draft.undo");
+        }
+
+        [Fact]
+        public async Task Expired_clock_autopicks_best_ranked_needed_league()
+        {
+            var h = Build(nameof(Expired_clock_autopicks_best_ranked_needed_league));
+            var poolId = await CreateStartedPool(h);
+            Assert.False(await h.Draft.AutopickIfExpired(poolId, h.Now.AddHours(11)));
+            Assert.True(await h.Draft.AutopickIfExpired(poolId, h.Now.AddHours(12)));
+            var p = h.Db.DraftPicks.Single();
+            Assert.True(p.IsAutopick);
+            Assert.Equal(101, p.CompetitorId); // BIG rank 1 (league order tie → rank → name)
+            Assert.Equal(2, State(h, poolId).CurrentPick);
+        }
+
+        [Fact]
+        public async Task Full_draft_completes_then_results_drive_standings()
+        {
+            var h = Build(nameof(Full_draft_completes_then_results_drive_standings));
+            var poolId = await CreateStartedPool(h, rounds: 3);
+            // Autopick everything: 3 members x 3 rounds.
+            for (var i = 0; i < 9; i++)
+            {
+                h.Now = h.Now.AddHours(13);
+                Assert.True(await h.Draft.AutopickIfExpired(poolId, h.Now));
+            }
+            Assert.Equal("drafted", State(h, poolId).Status);
+            foreach (var m in h.Db.PoolUsers.Where(p => p.PoolId == poolId).ToList())
+                Assert.Equal(3, h.Db.DraftPicks.Count(p => p.PoolUserId == m.Id && p.PoolId == poolId) );
+
+            var bigPicks = h.Db.DraftPicks.Where(p => p.SeasonId == h.BigSeason).ToList();
+            var champ = bigPicks[0];
+            var runnerUp = bigPicks[1];
+            var d = new DateOnly(2027, 6, 1);
+            Assert.True((await h.Results.UpsertElimination(h.A(Admin), h.BigSeason, champ.CompetitorId, new EliminationRequest { IsChampion = true, DecidedOn = d })).Ok);
+            Assert.True((await h.Results.UpsertElimination(h.A(Admin), h.BigSeason, runnerUp.CompetitorId, new EliminationRequest { RoundId = 1, DecidedOn = d })).Ok);
+            // An undrafted team losing in the semis scores for nobody.
+            var undrafted = Enumerable.Range(101, 8).First(id => bigPicks.All(p => p.CompetitorId != id));
+            Assert.True((await h.Results.UpsertElimination(h.A(Admin), h.BigSeason, undrafted, new EliminationRequest { RoundId = 2, DecidedOn = d })).Ok);
+            // Second champion is rejected.
+            Assert.Equal(409, (await h.Results.UpsertElimination(h.A(Admin), h.BigSeason, undrafted, new EliminationRequest { IsChampion = true, DecidedOn = d })).Status);
+
+            var home = (PoolHomeDto)(await h.Pools.Home(poolId, h.A(Admin))).Data!;
+            Assert.Equal(130m, home.Standings.Sum(s => s.Points));
+            Assert.Equal(80m, home.Standings.Single(s => s.PoolUserId == champ.PoolUserId).Points
+                - (champ.PoolUserId == runnerUp.PoolUserId ? 50m : 0m));
+            Assert.Equal(1, home.Standings[0].Rank);
+            h.Notifier.Verify(n => n.StandingsChanged(It.Is<IEnumerable<int>>(ids => ids.Contains(poolId))), Times.AtLeastOnce());
+
+            // Correction: champion row deleted → points drop.
+            Assert.True((await h.Results.DeleteElimination(h.A(Admin), h.BigSeason, champ.CompetitorId)).Ok);
+            home = (PoolHomeDto)(await h.Pools.Home(poolId, h.A(Admin))).Data!;
+            Assert.Equal(50m, home.Standings.Sum(s => s.Points));
+        }
+
+        [Fact]
+        public async Task Golf_placements_only_when_season_final()
+        {
+            var h = Build(nameof(Golf_placements_only_when_season_final));
+            Assert.True((await h.Results.ReplaceEventResults(h.A(Admin), 1, new List<EventResultEntry>
+            {
+                new() { CompetitorId = 301, FinishPos = 1 },
+                new() { CompetitorId = 302, FinishPos = 2 }, new() { CompetitorId = 303, FinishPos = 2 },
+                new() { CompetitorId = 304, FinishPos = null }
+            })).Ok);
+            Assert.Empty(h.Db.SeasonPlacements);
+            Assert.Equal("live", h.Db.SportSeasons.Single(s => s.Id == h.GolfSeason).Status);
+
+            var season = h.Db.SportSeasons.Single(s => s.Id == h.GolfSeason);
+            Assert.True((await h.Results.UpsertSeason(h.A(Admin), new SeasonUpsertRequest
+            {
+                Id = season.Id, SportLeagueId = 3, Label = season.Label, Status = "final"
+            })).Ok);
+            var placements = h.Db.SeasonPlacements.Where(p => p.SeasonId == h.GolfSeason).ToDictionary(p => p.CompetitorId);
+            Assert.Equal((1, 1), (placements[301].PlaceFrom, placements[301].PlaceTo));
+            Assert.Equal((2, 3), (placements[302].PlaceFrom, placements[302].PlaceTo));
+            Assert.False(placements.ContainsKey(304));
+
+            // Golfer not in field rejected.
+            Assert.Equal(400, (await h.Results.ReplaceEventResults(h.A(Admin), 2, new List<EventResultEntry> { new() { CompetitorId = 101, FinishPos = 1 } })).Status);
+        }
+
+        [Fact]
+        public async Task Replace_member_keeps_picks()
+        {
+            var h = Build(nameof(Replace_member_keeps_picks));
+            var poolId = await CreateStartedPool(h);
+            await h.Draft.MakePick(poolId, h.A(Admin), new MakePickRequest { OverallPick = 1, CompetitorId = 101 });
+            await h.Draft.MakePick(poolId, h.A(Bob), new MakePickRequest { OverallPick = 2, CompetitorId = 102 });
+            var bobPu = h.Db.PoolUsers.Single(p => p.OwnerId == Bob);
+            Assert.True((await h.Draft.ReplaceMember(poolId, bobPu.Id, h.A(Admin), new ReplaceMemberRequest { NewOwnerId = Dan })).Ok);
+            Assert.Equal(Dan, h.Db.PoolUsers.Single(p => p.Id == bobPu.Id).OwnerId);
+            Assert.Equal(bobPu.Id, h.Db.DraftPicks.Single(p => p.OverallPick == 2).PoolUserId);
+            Assert.Equal(409, (await h.Draft.ReplaceMember(poolId, bobPu.Id, h.A(Admin), new ReplaceMemberRequest { NewOwnerId = Cat })).Status);
+        }
+
+        [Fact]
+        public async Task Home_forbidden_for_non_members_and_hides_join_code()
+        {
+            var h = Build(nameof(Home_forbidden_for_non_members_and_hides_join_code));
+            var poolId = await CreateStartedPool(h);
+            Assert.Equal(403, (await h.Pools.Home(poolId, h.A(Dan))).Status);
+            var bobHome = (PoolHomeDto)(await h.Pools.Home(poolId, h.A(Bob))).Data!;
+            Assert.Null(bobHome.JoinCode);
+            var adminHome = (PoolHomeDto)(await h.Pools.Home(poolId, h.A(Admin))).Data!;
+            Assert.NotNull(adminHome.JoinCode);
+        }
+
+        [Fact]
+        public async Task Golf_undrafted_golfer_blocks_season_places_but_majors_use_real_finishes()
+        {
+            var h = Build(nameof(Golf_undrafted_golfer_blocks_season_places_but_majors_use_real_finishes));
+            var poolId = await CreateStartedPool(h, rounds: 3);
+            for (var i = 0; i < 9; i++)
+            {
+                h.Now = h.Now.AddHours(13);
+                Assert.True(await h.Draft.AutopickIfExpired(poolId, h.Now));
+            }
+            var golfPicks = h.Db.DraftPicks.Where(p => p.SeasonId == h.GolfSeason).OrderBy(p => p.OverallPick).ToList();
+            Assert.Equal(3, golfPicks.Count);
+            int g1 = golfPicks[0].CompetitorId, g2 = golfPicks[1].CompetitorId, g3 = golfPicks[2].CompetitorId;
+            var u = Enumerable.Range(301, 10).First(id => golfPicks.All(p => p.CompetitorId != id));
+
+            // Major 1: undrafted U wins, G1 2nd, G2 3rd, G3 MC. Major 2: U wins, G2 2nd, G1 4th.
+            Assert.True((await h.Results.ReplaceEventResults(h.A(Admin), 1, new List<EventResultEntry>
+            {
+                new() { CompetitorId = u, FinishPos = 1 }, new() { CompetitorId = g1, FinishPos = 2 },
+                new() { CompetitorId = g2, FinishPos = 3 }, new() { CompetitorId = g3, FinishPos = null }
+            })).Ok);
+            Assert.True((await h.Results.ReplaceEventResults(h.A(Admin), 2, new List<EventResultEntry>
+            {
+                new() { CompetitorId = u, FinishPos = 1 }, new() { CompetitorId = g2, FinishPos = 2 }, new() { CompetitorId = g1, FinishPos = 4 }
+            })).Ok);
+
+            // Per major: real finish, no move-up past the undrafted winner (G1 = 2nd = 5, not 8).
+            var lb = (GolfLeaderboardDto)(await h.Pools.GolfLeaderboard(poolId)).Data!;
+            var line = lb.Lines.ToDictionary(l => l.CompetitorId);
+            Assert.Equal(5m, line[g1].ByEvent[1].SubPoints);
+            Assert.Equal(16m, line[u].SubPoints);
+            Assert.Null(line[u].DraftedByPoolUserId);
+            Assert.Equal(1, line[u].Rank);
+
+            // Not final yet: golf scores nothing in the pool.
+            var home = (PoolHomeDto)(await h.Pools.Home(poolId, h.A(Admin))).Data!;
+            Assert.Equal(0m, home.Standings.Sum(s => s.Points));
+
+            var season = h.Db.SportSeasons.Single(s => s.Id == h.GolfSeason);
+            Assert.True((await h.Results.UpsertSeason(h.A(Admin), new SeasonUpsertRequest
+            {
+                Id = season.Id, SportLeagueId = 3, Label = season.Label, Status = "final"
+            })).Ok);
+
+            // Season: U 1st (80, scores for nobody). G1 and G2 tie on 8; G2's 2nd-best finish (3 vs 4) wins → G2 2nd = 50, G1 3rd = 30.
+            home = (PoolHomeDto)(await h.Pools.Home(poolId, h.A(Admin))).Data!;
+            decimal Pts(int poolUserId) => home.Standings.Single(s => s.PoolUserId == poolUserId).Points;
+            Assert.Equal(50m, Pts(golfPicks[1].PoolUserId));
+            Assert.Equal(30m, Pts(golfPicks[0].PoolUserId));
+            Assert.Equal(0m, Pts(golfPicks[2].PoolUserId));
+            Assert.Equal(80m, home.Standings.Sum(s => s.Points));
+        }
+
+        [Fact]
+        public async Task SetField_odds_null_keeps_zero_clears_and_field_is_normalized()
+        {
+            var h = Build(nameof(SetField_odds_null_keeps_zero_clears_and_field_is_normalized));
+            Assert.True((await h.Results.SetField(h.A(Admin), h.BigSeason, new List<FieldEntryRequest>
+            {
+                new() { CompetitorId = 101, DefaultRank = 1, TitleOdds = 100, Conference = "East" },
+                new() { CompetitorId = 102, DefaultRank = 2, TitleOdds = 300 }
+            })).Ok);
+            var sc = h.Db.SeasonCompetitors.Single(x => x.SeasonId == h.BigSeason && x.CompetitorId == 101);
+            Assert.Equal(("admin", "East"), (sc.OddsSource, sc.Conference));
+            Assert.NotNull(sc.OddsUpdatedAt);
+
+            var det = (SeasonDetailDto)(await h.Results.SeasonDetail(h.BigSeason)).Data!;
+            var f = det.Field.ToDictionary(x => x.CompetitorId);
+            Assert.Equal(0.666667m, f[101].TitleProb);      // 0.5 / 0.75
+            Assert.Null(f[103].TitleProb);
+            Assert.Equal(101, det.Field[0].CompetitorId);     // priced first
+
+            Assert.True((await h.Results.SetField(h.A(Admin), h.BigSeason, new List<FieldEntryRequest> { new() { CompetitorId = 101, DefaultRank = 1 } })).Ok);
+            Assert.Equal(100, h.Db.SeasonCompetitors.Single(x => x.SeasonId == h.BigSeason && x.CompetitorId == 101).TitleOdds);
+            Assert.True((await h.Results.SetField(h.A(Admin), h.BigSeason, new List<FieldEntryRequest> { new() { CompetitorId = 101, DefaultRank = 1, TitleOdds = 0 } })).Ok);
+            Assert.Null(h.Db.SeasonCompetitors.Single(x => x.SeasonId == h.BigSeason && x.CompetitorId == 101).TitleOdds);
+        }
+
+        [Fact]
+        public async Task Join_after_start_conflicts_but_existing_member_still_ok()
+        {
+            var h = Build(nameof(Join_after_start_conflicts_but_existing_member_still_ok));
+            var poolId = await CreateStartedPool(h);
+            var code = h.Db.DraftContests.Single().JoinCode;
+            Assert.Equal(409, (await h.Pools.Join(h.A(Dan), code)).Status);
+            Assert.True((await h.Pools.Join(h.A(Bob), code)).Ok);
+            Assert.Equal(3, h.Db.PoolUsers.Count(p => p.PoolId == poolId));
+        }
+
+        [Fact]
+        public async Task SetField_rank_only_save_keeps_display_name_and_empty_clears_it()
+        {
+            var h = Build(nameof(SetField_rank_only_save_keeps_display_name_and_empty_clears_it));
+            Assert.True((await h.Results.SetField(h.A(Admin), h.BigSeason,
+                new List<FieldEntryRequest> { new() { CompetitorId = 101, DefaultRank = 1, DisplayName = "Las Vegas A's" } })).Ok);
+            Assert.True((await h.Results.SetField(h.A(Admin), h.BigSeason,
+                new List<FieldEntryRequest> { new() { CompetitorId = 101, DefaultRank = 5 } })).Ok);
+            var sc = h.Db.SeasonCompetitors.Single(x => x.SeasonId == h.BigSeason && x.CompetitorId == 101);
+            Assert.Equal(5, sc.DefaultRank);
+            Assert.Equal("Las Vegas A's", sc.DisplayName);
+            Assert.True((await h.Results.SetField(h.A(Admin), h.BigSeason,
+                new List<FieldEntryRequest> { new() { CompetitorId = 101, DefaultRank = 5, DisplayName = "" } })).Ok);
+            Assert.Null(h.Db.SeasonCompetitors.Single(x => x.SeasonId == h.BigSeason && x.CompetitorId == 101).DisplayName);
+        }
+    }
+}
