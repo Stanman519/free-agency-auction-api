@@ -788,6 +788,40 @@ namespace FreeAgencyAuctionAPI.Tests.Services
         }
 
         [Fact]
+        public void ParseRecentMoves_KindSaysWhatHappened_IrTaxiTradeAreNotSignOrCut()
+        {
+            // Dec 2026 bug: IR moves showed on the dashboard as "cut" / "signed".
+            var raw = new List<MflTransaction>
+            {
+                new MflTransaction { type = "IR", franchise = "0003", timestamp = "1781350000", deactivated = "1,2,3," },
+                new MflTransaction { type = "IR", franchise = "0004", timestamp = "1781340000", activated = "4,", deactivated = "5," },
+                new MflTransaction { type = "TAXI", franchise = "0005", timestamp = "1781330000", promoted = "6,", demoted = "7," },
+                new MflTransaction { type = "TRADE", franchise = "0001", franchise2 = "0002", timestamp = "1781320000",
+                    franchise1_gave_up = "8,DP_1_2,", franchise2_gave_up = "9," },
+                new MflTransaction { type = "BBID_WAIVER", franchise = "0006", timestamp = "1781310000", transaction = "10,|1.00|11," },
+                new MflTransaction { type = "FREE_AGENT", franchise = "0006", timestamp = "1781300000", transaction = "12,|13," },
+            };
+
+            var kinds = MflService.ParseRecentMoves(raw).ToDictionary(m => (m.MflPlayerId, m.FranchiseId), m => (m.Kind, m.Action));
+
+            Assert.Equal(("IR_ON", "DROP"), kinds[(1, 3)]);
+            Assert.Equal(("IR_ON", "DROP"), kinds[(3, 3)]);
+            Assert.Equal(("IR_OFF", "ADD"), kinds[(4, 4)]);
+            Assert.Equal(("IR_ON", "DROP"), kinds[(5, 4)]);
+            Assert.Equal(("TAXI_OFF", "ADD"), kinds[(6, 5)]);
+            Assert.Equal(("TAXI_ON", "DROP"), kinds[(7, 5)]);
+            Assert.Equal(("TRADE_OUT", "DROP"), kinds[(8, 1)]);
+            Assert.Equal(("TRADE_IN", "ADD"), kinds[(8, 2)]);
+            Assert.Equal(("TRADE_OUT", "DROP"), kinds[(9, 2)]);
+            Assert.Equal(("TRADE_IN", "ADD"), kinds[(9, 1)]);
+            Assert.Equal(("SIGN", "ADD"), kinds[(10, 6)]);
+            Assert.Equal(("CUT", "DROP"), kinds[(11, 6)]);
+            Assert.Equal(("SIGN", "ADD"), kinds[(12, 6)]);
+            Assert.Equal(("CUT", "DROP"), kinds[(13, 6)]);
+            Assert.Equal(15, kinds.Count); // draft pick DP_1_2 skipped
+        }
+
+        [Fact]
         public void ParseRecentMoves_SkipsTradeProposalsOnly()
         {
             var raw = new List<MflTransaction>

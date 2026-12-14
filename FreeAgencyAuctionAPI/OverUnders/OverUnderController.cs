@@ -351,25 +351,21 @@ namespace FreeAgencyAuctionAPI.OverUnders
 
             try
             {
-                var standings = await _espnApi.GetNflStandingsByYear(thisYear);
+                var entries = EspnStandingsParser.Parse(await _espnApi.GetNflStandingsByYear(thisYear));
+                if (entries.Count == 0)
+                    throw new InvalidOperationException("ESPN standings returned no teams");
                 var dbTeams = _db.SeasonWins.Where(_ => _.Year == thisYear).ToList();
-                var entries = standings.Children?
-                    .SelectMany(c => c.Standings?.Entries ?? new List<EspnStandingEntry>())
-                    ?? Enumerable.Empty<EspnStandingEntry>();
 
                 foreach (var entry in entries)
                 {
-                    if (!EspnAbbreviationToTricode.TryGetValue(entry.Team?.Abbreviation ?? "", out var tricode))
+                    if (!EspnAbbreviationToTricode.TryGetValue(entry.Abbreviation, out var tricode))
                         continue;
                     var foundDbTeam = dbTeams.Find(db => db.Franchise.Tricode == tricode);
                     if (foundDbTeam == null)
                         continue;
 
-                    var wins = (int)(entry.Stats?.FirstOrDefault(s => s.Name == "wins")?.Value ?? 0);
-                    var losses = (int)(entry.Stats?.FirstOrDefault(s => s.Name == "losses")?.Value ?? 0);
-                    var ties = (int)(entry.Stats?.FirstOrDefault(s => s.Name == "ties")?.Value ?? 0);
-                    foundDbTeam.RealWins = wins;
-                    foundDbTeam.GamesRemaining = 17 - (wins + losses + ties);
+                    foundDbTeam.RealWins = entry.Wins;
+                    foundDbTeam.GamesRemaining = 17 - (entry.Wins + entry.Losses + entry.Ties);
                 }
                 await _db.SaveChangesAsync();
                 return Ok();

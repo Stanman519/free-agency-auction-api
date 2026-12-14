@@ -2070,7 +2070,7 @@ namespace FreeAgencyAuctionAPI.Services
                     m.PlayerName = $"#{m.MflPlayerId}";
                 }
 
-                if (m.Action == "ADD" && salaryMap.TryGetValue(m.MflPlayerId, out var s))
+                if ((m.Kind == "SIGN" || m.Kind == "TRADE_IN") && salaryMap.TryGetValue(m.MflPlayerId, out var s))
                 {
                     if (int.TryParse(s.salary, out var sv)) m.Salary = sv;
                     if (int.TryParse(s.contractYear, out var yv)) m.Years = yv;
@@ -2084,8 +2084,9 @@ namespace FreeAgencyAuctionAPI.Services
         // Formats:
         //   FREE_AGENT:  "<adds>|<drops>"                 e.g. "|14840," = drop 14840; "14073,|" = add 14073
         //   BBID_WAIVER: "<wonId>,|<bid>|<droppedId>,"    bid ignored
-        //   IR:          activated/deactivated comma-separated id lists
-        //   TAXI:        promoted/demoted comma-separated id lists
+        //   IR:          activated (off IR → IR_OFF) / deactivated (onto IR → IR_ON) id lists
+        //   TAXI:        promoted (off taxi → TAXI_OFF) / demoted (onto taxi → TAXI_ON) id lists
+        // Kind says what happened (UI wording); Action is just roster direction. IR/taxi are not signings or cuts.
         //   TRADE:       franchise1_gave_up / franchise2_gave_up — numeric tokens are players,
         //                DP_*/FP_* are picks (skipped). Each player swap → DROP for giver + ADD for receiver.
         // Filter: by_commish=="1" with more than 3 player ids in the transaction string → skipped (bulk reset noise).
@@ -2113,9 +2114,9 @@ namespace FreeAgencyAuctionAPI.Services
                         var dropIds = ParseIds(dropped).ToList();
                         if (t.by_commish == "1" && (addIds.Count + dropIds.Count) > 3) break;
                         foreach (var pid in addIds)
-                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "ADD", MflPlayerId = pid });
+                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "ADD", Kind = "SIGN", MflPlayerId = pid });
                         foreach (var pid in dropIds)
-                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "DROP", MflPlayerId = pid });
+                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "DROP", Kind = "CUT", MflPlayerId = pid });
                         break;
                     }
                     case "BBID_WAIVER":
@@ -2126,27 +2127,27 @@ namespace FreeAgencyAuctionAPI.Services
                         var won = parts.Length > 0 ? parts[0] : "";
                         var dropped = parts.Length > 2 ? parts[2] : "";
                         foreach (var pid in ParseIds(won))
-                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "ADD", MflPlayerId = pid });
+                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "ADD", Kind = "SIGN", MflPlayerId = pid });
                         foreach (var pid in ParseIds(dropped))
-                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "DROP", MflPlayerId = pid });
+                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "DROP", Kind = "CUT", MflPlayerId = pid });
                         break;
                     }
                     case "IR":
                     {
                         if (!int.TryParse(t.franchise, out var franchiseId)) break;
                         foreach (var pid in ParseIds(t.activated))
-                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "ADD", MflPlayerId = pid });
+                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "ADD", Kind = "IR_OFF", MflPlayerId = pid });
                         foreach (var pid in ParseIds(t.deactivated))
-                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "DROP", MflPlayerId = pid });
+                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "DROP", Kind = "IR_ON", MflPlayerId = pid });
                         break;
                     }
                     case "TAXI":
                     {
                         if (!int.TryParse(t.franchise, out var franchiseId)) break;
                         foreach (var pid in ParseIds(t.promoted))
-                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "ADD", MflPlayerId = pid });
+                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "ADD", Kind = "TAXI_OFF", MflPlayerId = pid });
                         foreach (var pid in ParseIds(t.demoted))
-                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "DROP", MflPlayerId = pid });
+                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = franchiseId, Action = "DROP", Kind = "TAXI_ON", MflPlayerId = pid });
                         break;
                     }
                     case "TRADE":
@@ -2155,13 +2156,13 @@ namespace FreeAgencyAuctionAPI.Services
                         if (!int.TryParse(t.franchise2, out var f2)) break;
                         foreach (var pid in ParseIds(t.franchise1_gave_up))
                         {
-                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = f1, Action = "DROP", MflPlayerId = pid });
-                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = f2, Action = "ADD", MflPlayerId = pid });
+                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = f1, Action = "DROP", Kind = "TRADE_OUT", MflPlayerId = pid });
+                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = f2, Action = "ADD", Kind = "TRADE_IN", MflPlayerId = pid });
                         }
                         foreach (var pid in ParseIds(t.franchise2_gave_up))
                         {
-                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = f2, Action = "DROP", MflPlayerId = pid });
-                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = f1, Action = "ADD", MflPlayerId = pid });
+                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = f2, Action = "DROP", Kind = "TRADE_OUT", MflPlayerId = pid });
+                            moves.Add(new RecentMoveDTO { Timestamp = when, FranchiseId = f1, Action = "ADD", Kind = "TRADE_IN", MflPlayerId = pid });
                         }
                         break;
                     }

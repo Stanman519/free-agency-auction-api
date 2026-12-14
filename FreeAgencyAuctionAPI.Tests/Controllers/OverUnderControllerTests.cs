@@ -291,29 +291,19 @@ namespace FreeAgencyAuctionAPI.Tests.Controllers
         private static int CurrentSeasonYear() =>
             DateTime.UtcNow.Month < 4 ? DateTime.UtcNow.Year - 1 : DateTime.UtcNow.Year;
 
-        private static EspnStandingsResponse EspnResponse(params (string abbreviation, double wins, double losses, double ties)[] teams) =>
-            new()
-            {
-                Children = new List<EspnConference>
-                {
-                    new EspnConference
-                    {
-                        Standings = new EspnStandings
-                        {
-                            Entries = teams.Select(t => new EspnStandingEntry
-                            {
-                                Team = new EspnTeam { Abbreviation = t.abbreviation },
-                                Stats = new List<EspnStat>
-                                {
-                                    new EspnStat { Name = "wins", Value = t.wins },
-                                    new EspnStat { Name = "losses", Value = t.losses },
-                                    new EspnStat { Name = "ties", Value = t.ties },
-                                },
-                            }).ToList(),
-                        },
-                    },
-                },
-            };
+        // ESPN core-API shape (sports.core.api.espn.com): teams only as $ref links (id 9 = GB, 28 = WSH).
+        private static string EspnResponse(params (int espnTeamId, double wins, double losses, double ties)[] teams) =>
+            "{\"$ref\":\"http://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2026/types/2/groups/9/standings/0\",\"standings\":["
+            + string.Join(",", teams.Select(t =>
+                $"{{\"team\":{{\"$ref\":\"http://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2026/teams/{t.espnTeamId}?lang=en&region=us\"}},"
+                + "\"records\":["
+                + "{\"name\":\"Home\",\"stats\":[{\"name\":\"wins\",\"value\":99.0}]},"
+                + $"{{\"$ref\":\"x\",\"id\":\"0\",\"name\":\"overall\",\"type\":\"total\",\"stats\":["
+                + "{\"name\":\"OTLosses\",\"value\":0.0},{\"name\":\"clinchPlayoffDate\"},"
+                + $"{{\"name\":\"losses\",\"value\":{t.losses:0.0}}},"
+                + $"{{\"name\":\"ties\",\"value\":{t.ties:0.0}}},"
+                + $"{{\"name\":\"wins\",\"value\":{t.wins:0.0}}}]}}]}}"))
+            + "]}";
 
         [Fact]
         public async Task UpdateNFLTeamWins_MapsEspnAbbreviationsToTricodes_AndUpdatesRealWins()
@@ -330,7 +320,7 @@ namespace FreeAgencyAuctionAPI.Tests.Controllers
             var espnApi = new Mock<IEspnApi>();
             espnApi
                 .Setup(a => a.GetNflStandingsByYear(year))
-                .ReturnsAsync(EspnResponse(("GB", 10, 5, 1), ("WSH", 3, 12, 0)));
+                .ReturnsAsync(EspnResponse((9, 10, 5, 1), (28, 3, 12, 0)));
             var controller = BuildController(db, espnApi: espnApi.Object);
 
             var result = await controller.UpdateNFLTeamWins();
@@ -357,6 +347,35 @@ namespace FreeAgencyAuctionAPI.Tests.Controllers
             var result = await controller.UpdateNFLTeamWins();
 
             Assert.IsType<BadRequestObjectResult>(result);
+        }
+
+        [Fact]
+        public async Task UpdateNFLTeamWins_EmptyStandings_IsBadRequest_AndChangesNothing()
+        {
+            var db = BuildDb(nameof(UpdateNFLTeamWins_EmptyStandings_IsBadRequest_AndChangesNothing));
+            var espnApi = new Mock<IEspnApi>();
+            espnApi.Setup(a => a.GetNflStandingsByYear(It.IsAny<int>())).ReturnsAsync("{\"standings\":[]}");
+            var controller = BuildController(db, espnApi: espnApi.Object);
+
+            Assert.IsType<BadRequestObjectResult>(await controller.UpdateNFLTeamWins());
+        }
+
+        [Fact]
+        public void EspnStandingsParser_UsesOverallRecord_MapsIds_SkipsUnknownTeams()
+        {
+            var json = EspnResponse((9, 10, 5, 1), (28, 3, 12, 0), (31, 1, 1, 0)); // 31 = unused id
+            var parsed = EspnStandingsParser.Parse(json);
+            Assert.Equal(2, parsed.Count);
+            Assert.Equal(new EspnTeamRecord("GB", 10, 5, 1), parsed[0]);   // not the "Home" record's 99 wins
+            Assert.Equal(new EspnTeamRecord("WSH", 3, 12, 0), parsed[1]);
+        }
+
+        [Fact]
+        public void EspnStandingsParser_All32TeamIdsMapToKnownTricodes()
+        {
+            Assert.Equal(32, EspnStandingsParser.TeamIdToAbbreviation.Count);
+            var json = EspnResponse(EspnStandingsParser.TeamIdToAbbreviation.Keys.Select(id => (id, 1.0, 0.0, 0.0)).ToArray());
+            Assert.Equal(32, EspnStandingsParser.Parse(json).Select(r => r.Abbreviation).Distinct().Count());
         }
     }
 }
