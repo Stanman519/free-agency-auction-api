@@ -122,6 +122,8 @@ namespace FreeAgencyAuctionAPI
             services.AddScoped<IMsdDraftService, MsdDraftService>();
             services.AddScoped<IMsdPoolService, MsdPoolService>();
             services.AddScoped<IMsdResultsService, MsdResultsService>();
+            services.AddHttpClient<IOddsFeedClient, OddsFeedClient>(c => c.Timeout = System.TimeSpan.FromSeconds(20));
+            services.AddScoped<IMsdOddsService, MsdOddsService>();
             services.AddSingleton<DraftClockScheduler>();
             services.AddSingleton<IDraftClockScheduler>(sp => sp.GetRequiredService<DraftClockScheduler>());
             services.AddHostedService<DraftClockBackgroundService>();

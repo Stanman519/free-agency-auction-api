@@ -201,12 +201,13 @@ insert into competitor (sportleagueid, name, abbrev, logo, color, externalids) s
 ) v(name, abbrev, logo, color, ext) where l.code = 'MLS'
 on conflict (sportleagueid, name) do update set abbrev = excluded.abbrev, logo = excluded.logo, color = excluded.color, externalids = competitor.externalids || excluded.externalids;
 
--- WNBA: 14 teams
+-- WNBA: 15 teams
 insert into competitor (sportleagueid, name, abbrev, logo, color, externalids) select l.id, v.name, v.abbrev, v.logo, v.color, v.ext::jsonb from sportleague l, (values
   ('Atlanta Dream', 'ATL', 'https://a.espncdn.com/i/teamlogos/wnba/500/atl.png', 'e31837', '{"espn": "20"}'),
   ('Chicago Sky', 'CHI', 'https://a.espncdn.com/i/teamlogos/wnba/500/chi.png', '5091cd', '{"espn": "19"}'),
   ('Dallas Wings', 'DAL', 'https://a.espncdn.com/i/teamlogos/wnba/500/dal.png', '002b5c', '{"espn": "3"}'),
   ('Golden State Valkyries', 'GS', 'https://a.espncdn.com/i/teamlogos/wnba/500/gs.png', 'b38fcf', '{"espn": "129689"}'),
+  ('Houston Comets', 'HOU', 'https://a.espncdn.com/i/teamlogos/wnba/500/hou.png', 'ce0e2d', '{"espn": "4"}'),
   ('Indiana Fever', 'IND', 'https://a.espncdn.com/i/teamlogos/wnba/500/ind.png', '002d62', '{"espn": "5"}'),
   ('Las Vegas Aces', 'LV', 'https://a.espncdn.com/i/teamlogos/wnba/500/lv.png', 'a7a8aa', '{"espn": "17"}'),
   ('Los Angeles Sparks', 'LA', 'https://a.espncdn.com/i/teamlogos/wnba/500/la.png', '552583', '{"espn": "6"}'),

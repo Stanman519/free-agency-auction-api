@@ -20,13 +20,15 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         private readonly IMsdDraftService _draft;
         private readonly IMsdPoolService _pools;
         private readonly IMsdResultsService _results;
+        private readonly IMsdOddsService _odds;
 
-        public MultiSportDraftController(AuctionContext db, IMsdDraftService draft, IMsdPoolService pools, IMsdResultsService results)
+        public MultiSportDraftController(AuctionContext db, IMsdDraftService draft, IMsdPoolService pools, IMsdResultsService results, IMsdOddsService odds)
         {
             _db = db;
             _draft = draft;
             _pools = pools;
             _results = results;
+            _odds = odds;
         }
 
         private async Task<MsdActor?> Actor()
@@ -107,6 +109,8 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         [HttpGet("admin/templates/{year:int}")] public Task<IActionResult> Template(int year) => Run(_ => _results.GetTemplate(year), adminOnly: true);
         [HttpPut("admin/templates/{year:int}")]
         public Task<IActionResult> SetTemplate(int year, [FromBody] List<TemplateEntry> entries) => Run(a => _results.SetTemplate(a, year, entries), adminOnly: true);
+
+        [HttpPost("admin/odds/refresh")] public Task<IActionResult> RefreshOdds([FromBody] OddsRefreshRequest req) => Run(a => _odds.Refresh(a, req), adminOnly: true);
 
         // ───────── Admin: results ─────────
         [HttpPut("admin/seasons/{seasonId:int}/eliminations/{competitorId:int}")]
