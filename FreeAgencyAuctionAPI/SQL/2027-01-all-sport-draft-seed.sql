@@ -221,7 +221,7 @@ insert into competitor (sportleagueid, name, abbrev, logo, color, externalids) s
 ) v(name, abbrev, logo, color, ext) where l.code = 'WNBA'
 on conflict (sportleagueid, name) do update set abbrev = excluded.abbrev, logo = excluded.logo, color = excluded.color, externalids = competitor.externalids || excluded.externalids;
 
--- CFB: 122 teams
+-- CFB: 138 FBS teams
 insert into competitor (sportleagueid, name, abbrev, logo, color, externalids) select l.id, v.name, v.abbrev, v.logo, v.color, v.ext::jsonb from sportleague l, (values
   ('Air Force Falcons', 'AF', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2005.png', '003594', '{"espn": "2005"}'),
   ('Akron Zips', 'AKR', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2006.png', '041e42', '{"espn": "2006"}'),
@@ -344,7 +344,23 @@ insert into competitor (sportleagueid, name, abbrev, logo, color, externalids) s
   ('Washington State Cougars', 'WSU', 'https://a.espncdn.com/i/teamlogos/ncaa/500/265.png', 'a60f2d', '{"espn": "265"}'),
   ('West Virginia Mountaineers', 'WVU', 'https://a.espncdn.com/i/teamlogos/ncaa/500/277.png', 'eaaa00', '{"espn": "277"}'),
   ('Western Kentucky Hilltoppers', 'WKU', 'https://a.espncdn.com/i/teamlogos/ncaa/500/98.png', 'e13a3e', '{"espn": "98"}'),
-  ('Wisconsin Badgers', 'WIS', 'https://a.espncdn.com/i/teamlogos/ncaa/500/275.png', 'a00000', '{"espn": "275"}')
+  ('Wisconsin Badgers', 'WIS', 'https://a.espncdn.com/i/teamlogos/ncaa/500/275.png', 'a00000', '{"espn": "275"}'),
+  ('Purdue Boilermakers', 'PUR', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2509.png', 'ceb888', '{"espn": "2509"}'),
+  ('Sam Houston Bearkats', 'SHSU', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2534.png', 'f56423', '{"espn": "2534"}'),
+  ('SMU Mustangs', 'SMU', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2567.png', 'a80000', '{"espn": "2567"}'),
+  ('Southern Miss Golden Eagles', 'USM', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2572.png', 'ffc72c', '{"espn": "2572"}'),
+  ('South Carolina Gamecocks', 'SC', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2579.png', '73000a', '{"espn": "2579"}'),
+  ('Missouri State Bears', 'MOST', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2623.png', '5e0009', '{"espn": "2623"}'),
+  ('TCU Horned Frogs', 'TCU', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2628.png', '4d1979', '{"espn": "2628"}'),
+  ('Tennessee Volunteers', 'TENN', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2633.png', 'ff8200', '{"espn": "2633"}'),
+  ('UTSA Roadrunners', 'UTSA', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2636.png', '0c2340', '{"espn": "2636"}'),
+  ('UTEP Miners', 'UTEP', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2638.png', 'ff8200', '{"espn": "2638"}'),
+  ('Texas Tech Red Raiders', 'TTU', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2641.png', 'da291c', '{"espn": "2641"}'),
+  ('Toledo Rockets', 'TOL', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2649.png', '0b2240', '{"espn": "2649"}'),
+  ('Troy Trojans', 'TROY', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2653.png', '862633', '{"espn": "2653"}'),
+  ('Tulane Green Wave', 'TULN', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2655.png', '006747', '{"espn": "2655"}'),
+  ('Western Michigan Broncos', 'WMU', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2711.png', '532e1f', '{"espn": "2711"}'),
+  ('Wyoming Cowboys', 'WYO', 'https://a.espncdn.com/i/teamlogos/ncaa/500/2751.png', '492f24', '{"espn": "2751"}')
 ) v(name, abbrev, logo, color, ext) where l.code = 'CFB'
 on conflict (sportleagueid, name) do update set abbrev = excluded.abbrev, logo = excluded.logo, color = excluded.color, externalids = competitor.externalids || excluded.externalids;
 

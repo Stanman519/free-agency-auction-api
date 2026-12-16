@@ -223,6 +223,40 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
         }
 
         [Fact]
+        public void Commence_parsed_and_earlier_season_detected()
+        {
+            var json = @"[{""id"":""a"",""commence_time"":""2026-12-18T01:15:00Z"",""bookmakers"":[]}]";
+            var c = OddsApiFeed.ParseCommence(json);
+            Assert.Equal(new DateTime(2026, 12, 18, 1, 15, 0, DateTimeKind.Utc), c);
+            Assert.True(OddsApiFeed.IsEarlierSeason(c, new DateOnly(2027, 9, 9)));   // NFL 2027 vs SB LXI market
+            Assert.True(OddsApiFeed.IsEarlierSeason(new DateTime(2027, 1, 26), new DateOnly(2027, 8, 28))); // CFP Jan 2027 vs CFB 2027
+            Assert.False(OddsApiFeed.IsEarlierSeason(new DateTime(2027, 6, 20), new DateOnly(2026, 10, 7))); // NHL final in its season
+            Assert.False(OddsApiFeed.IsEarlierSeason(new DateTime(2027, 4, 8, 11, 40, 0), new DateOnly(2027, 4, 8))); // Masters
+            Assert.False(OddsApiFeed.IsEarlierSeason(new DateTime(2027, 9, 9), new DateOnly(2027, 9, 9)));
+            Assert.False(OddsApiFeed.IsEarlierSeason(null, new DateOnly(2027, 9, 9)));
+            Assert.False(OddsApiFeed.IsEarlierSeason(c, null));
+        }
+
+        [Fact]
+        public async Task Last_seasons_market_clears_feed_odds_keeps_manual()
+        {
+            var f = Build(nameof(Last_seasons_market_clears_feed_odds_keeps_manual));
+            f.Db.SportSeasons.Single(s => s.Id == 20).StartsOn = new DateOnly(2027, 10, 7); // pretend NHL season is next year's
+            f.Sc(201).TitleOdds = 650; f.Sc(201).OddsSource = "the-odds-api:icehockey_nhl_championship_winner";
+            f.Sc(202).TitleOdds = 4000; f.Sc(202).OddsSource = "admin";
+            f.Db.SaveChanges();
+            f.Feed.Setup(x => x.OddsApiOutrights("icehockey_nhl_championship_winner"))
+                .ReturnsAsync((OddsApiJson(("dk", new[] { ("Florida Panthers", 500) })).Replace("\"id\":\"x\"", "\"id\":\"x\",\"commence_time\":\"2026-12-18T01:15:00Z\""), 495));
+
+            var res = await Run(f);
+            Assert.Null(f.Sc(201).TitleOdds);
+            Assert.Equal(4000, f.Sc(202).TitleOdds);
+            var nhl = res.Leagues.Single(l => l.Code == "NHL");
+            Assert.Equal((0, 1, 1), (nhl.Updated, nhl.Cleared, nhl.KeptManual));
+            Assert.Contains("last season", nhl.Note);
+        }
+
+        [Fact]
         public async Task Unknown_year_is_not_found()
         {
             var f = Build(nameof(Unknown_year_is_not_found));

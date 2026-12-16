@@ -122,7 +122,8 @@ namespace FreeAgencyAuctionAPI
             services.AddScoped<IMsdDraftService, MsdDraftService>();
             services.AddScoped<IMsdPoolService, MsdPoolService>();
             services.AddScoped<IMsdResultsService, MsdResultsService>();
-            services.AddHttpClient<IOddsFeedClient, OddsFeedClient>(c => c.Timeout = System.TimeSpan.FromSeconds(20));
+            // RemoveAllLoggers: the Odds API key rides in the query string; default HttpClient logging would print it
+            services.AddHttpClient<IOddsFeedClient, OddsFeedClient>(c => c.Timeout = System.TimeSpan.FromSeconds(20)).RemoveAllLoggers();
             services.AddScoped<IMsdOddsService, MsdOddsService>();
             services.AddSingleton<DraftClockScheduler>();
             services.AddSingleton<IDraftClockScheduler>(sp => sp.GetRequiredService<DraftClockScheduler>());

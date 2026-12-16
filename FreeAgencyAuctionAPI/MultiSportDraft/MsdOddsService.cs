@@ -77,6 +77,29 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             return keys;
         }
 
+        /// <summary>Earliest commence_time in an outrights response. Odds API markets carry no season, so this is the only hint of which one it is.</summary>
+        public static DateTime? ParseCommence(string json)
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return null;
+            DateTime? min = null;
+            foreach (var ev in doc.RootElement.EnumerateArray())
+                if (ev.TryGetProperty("commence_time", out var c) && c.ValueKind == JsonValueKind.String &&
+                    DateTime.TryParse(c.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var t) &&
+                    (min == null || t < min)) min = t;
+            return min;
+        }
+
+        /// <summary>
+        /// True when the market resolves/starts long before the season does, i.e. it's the previous season's market
+        /// (Dec 2026: Super Bowl winner = LXI, NCAAF = Jan 2027 CFP, while the pool counts the 2027 seasons).
+        /// commence_time is the final for some sports and the next game for others, hence the wide window.
+        /// </summary>
+        public static bool IsEarlierSeason(DateTime? commence, DateOnly? seasonStart) =>
+            commence != null && seasonStart != null && commence.Value < seasonStart.Value.ToDateTime(TimeOnly.MinValue).AddDays(-EarlierSeasonDays);
+
+        public const int EarlierSeasonDays = 180;
+
         /// <summary>GET /v4/sports/{key}/odds?markets=outrights&amp;oddsFormat=american → (name, median american odds across books).</summary>
         public static List<(string Name, int Odds)> ParseOutrights(string json)
         {
@@ -363,6 +386,15 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                             if (remaining != null) result.OddsApiCreditsRemaining = remaining;
                             var rows = json == null ? new() : OddsApiFeed.ParseOutrights(json);
                             if (rows.Count == 0) continue;
+                            var commence = OddsApiFeed.ParseCommence(json!);
+                            if (OddsApiFeed.IsEarlierSeason(commence, x.Season.StartsOn))
+                            {
+                                // last season's market: clear old feed odds rather than keep wrong-season prices
+                                priced = new();
+                                line.Source = $"{SourceOddsApi}:{key}";
+                                line.Note = $"Feed still has last season's market ({commence:yyyy-MM-dd}); odds cleared. Retry after that season ends.";
+                                break;
+                            }
                             var byName = new Dictionary<string, SeasonCompetitor>();
                             foreach (var f in field)
                                 foreach (var n in Names(f.C, f.Sc))
