@@ -161,6 +161,10 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
     /// <summary>Where each league's title odds come from. ESPN first (free); Odds API fallback/only. Keys not offered are skipped for free.</summary>
     public static class OddsSources
     {
+        /// <summary>Suffix on seasoncompetitor.oddssource: prices are the current season's, standing in for the drafted one.</summary>
+        public const string ProxyTag = "#current-season";
+        public static bool IsProxy(string? oddsSource) => oddsSource != null && oddsSource.EndsWith(ProxyTag, StringComparison.Ordinal);
+
         public static readonly IReadOnlyDictionary<string, string[]> OddsApiKeys = new Dictionary<string, string[]>
         {
             ["NFL"] = new[] { "americanfootball_nfl_super_bowl_winner" },
@@ -280,6 +284,8 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         public int Cleared { get; set; }
         public int KeptManual { get; set; }
         public int FieldSize { get; set; }
+        /// <summary>Prices are this season's, standing in until next season's board is posted.</summary>
+        public bool Proxy { get; set; }
         public List<string> Unmatched { get; set; } = new();
         public string? Note { get; set; }
     }
@@ -387,14 +393,10 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                             var rows = json == null ? new() : OddsApiFeed.ParseOutrights(json);
                             if (rows.Count == 0) continue;
                             var commence = OddsApiFeed.ParseCommence(json!);
-                            if (OddsApiFeed.IsEarlierSeason(commence, x.Season.StartsOn))
-                            {
-                                // last season's market: clear old feed odds rather than keep wrong-season prices
-                                priced = new();
-                                line.Source = $"{SourceOddsApi}:{key}";
-                                line.Note = $"Feed still has last season's market ({commence:yyyy-MM-dd}); odds cleared. Retry after that season ends.";
-                                break;
-                            }
+                            // Next season's board isn't posted yet (e.g. Dec: Super Bowl market = this season's game).
+                            // Keep this season's prices as a stand-in, tagged so the draft room marks them with *.
+                            // The first refresh after the real board appears overwrites them.
+                            var proxy = OddsApiFeed.IsEarlierSeason(commence, x.Season.StartsOn);
                             var byName = new Dictionary<string, SeasonCompetitor>();
                             foreach (var f in field)
                                 foreach (var n in Names(f.C, f.Sc))
@@ -403,7 +405,12 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                             foreach (var (name, odds) in rows)
                                 if (byName.TryGetValue(OddsText.NormName(name), out var sc)) priced[sc] = odds;
                                 else unmatched.Add(name);
-                            line.Source = $"{SourceOddsApi}:{key}";
+                            line.Source = $"{SourceOddsApi}:{key}{(proxy ? OddsSources.ProxyTag : "")}";
+                            if (proxy)
+                            {
+                                line.Proxy = true;
+                                line.Note = $"Next season's odds aren't posted yet; using this season's (shown with *). Refresh after {commence:MMM d}.";
+                            }
                             break;
                         }
                         if (priced == null) line.Note = "No market offered yet.";

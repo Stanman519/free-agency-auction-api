@@ -119,6 +119,8 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         /// <summary>Title probability normalized within the season (sums to 1). Cross-sport sort key.</summary>
         public decimal? TitleProb { get; set; }
         public DateTime? OddsUpdatedAt { get; set; }
+        /// <summary>Odds are the current season's, standing in for the drafted season (UI shows *).</summary>
+        public bool OddsIsProxy { get; set; }
     }
 
     public static class FieldMapper
@@ -150,7 +152,8 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                 Division = r.Sc.Division,
                 TitleOdds = r.Sc.TitleOdds,
                 TitleProb = probs.TryGetValue((r.Sc.SeasonId, r.C.Id), out var p) ? Math.Round(p, 6) : null,
-                OddsUpdatedAt = r.Sc.OddsUpdatedAt
+                OddsUpdatedAt = r.Sc.OddsUpdatedAt,
+                OddsIsProxy = r.Sc.TitleOdds != null && OddsSources.IsProxy(r.Sc.OddsSource)
             }).ToList();
         }
     }

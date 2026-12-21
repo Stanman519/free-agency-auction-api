@@ -238,22 +238,34 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
         }
 
         [Fact]
-        public async Task Last_seasons_market_clears_feed_odds_keeps_manual()
+        public async Task Last_seasons_market_kept_as_tagged_stand_in_then_replaced_by_real_board()
         {
-            var f = Build(nameof(Last_seasons_market_clears_feed_odds_keeps_manual));
-            f.Db.SportSeasons.Single(s => s.Id == 20).StartsOn = new DateOnly(2027, 10, 7); // pretend NHL season is next year's
-            f.Sc(201).TitleOdds = 650; f.Sc(201).OddsSource = "the-odds-api:icehockey_nhl_championship_winner";
+            var f = Build(nameof(Last_seasons_market_kept_as_tagged_stand_in_then_replaced_by_real_board));
+            f.Db.SportSeasons.Single(s => s.Id == 20).StartsOn = new DateOnly(2027, 10, 7); // NHL season = next year's
             f.Sc(202).TitleOdds = 4000; f.Sc(202).OddsSource = "admin";
             f.Db.SaveChanges();
-            f.Feed.Setup(x => x.OddsApiOutrights("icehockey_nhl_championship_winner"))
-                .ReturnsAsync((OddsApiJson(("dk", new[] { ("Florida Panthers", 500) })).Replace("\"id\":\"x\"", "\"id\":\"x\",\"commence_time\":\"2026-12-18T01:15:00Z\""), 495));
+            string Json(int price, string commence) =>
+                OddsApiJson(("dk", new[] { ("Florida Panthers", price) })).Replace("\"id\":\"x\"", $"\"id\":\"x\",\"commence_time\":\"{commence}\"");
+            f.Feed.Setup(x => x.OddsApiOutrights("icehockey_nhl_championship_winner")).ReturnsAsync((Json(500, "2026-12-18T01:15:00Z"), 495));
 
             var res = await Run(f);
-            Assert.Null(f.Sc(201).TitleOdds);
-            Assert.Equal(4000, f.Sc(202).TitleOdds);
             var nhl = res.Leagues.Single(l => l.Code == "NHL");
-            Assert.Equal((0, 1, 1), (nhl.Updated, nhl.Cleared, nhl.KeptManual));
-            Assert.Contains("last season", nhl.Note);
+            Assert.True(nhl.Proxy);
+            Assert.Contains("this season", nhl.Note);
+            Assert.Equal(500, f.Sc(201).TitleOdds);
+            Assert.True(OddsSources.IsProxy(f.Sc(201).OddsSource));
+            Assert.Equal(4000, f.Sc(202).TitleOdds); // manual untouched
+            var dto = FieldMapper.ToDtos(f.Db.SeasonCompetitors.Where(s => s.SeasonId == 20).ToList()
+                .Select(sc => (sc, f.Db.Competitors.Single(c => c.Id == sc.CompetitorId))));
+            Assert.True(dto.Single(d => d.CompetitorId == 201).OddsIsProxy);
+            Assert.False(dto.Single(d => d.CompetitorId == 202).OddsIsProxy);
+
+            // real next-season board appears → replaces the stand-in, tag gone
+            f.Feed.Setup(x => x.OddsApiOutrights("icehockey_nhl_championship_winner")).ReturnsAsync((Json(900, "2027-10-07T23:00:00Z"), 494));
+            res = await Run(f);
+            Assert.False(res.Leagues.Single(l => l.Code == "NHL").Proxy);
+            Assert.Equal(900, f.Sc(201).TitleOdds);
+            Assert.False(OddsSources.IsProxy(f.Sc(201).OddsSource));
         }
 
         [Fact]
