@@ -69,6 +69,9 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         [HttpPost("pools/{poolId:int}/picks")] public Task<IActionResult> Pick(int poolId, [FromBody] MakePickRequest req) => Run(a => _draft.MakePick(poolId, a, req));
 
         // ───────── Commissioner ─────────
+        [HttpPut("pools/{poolId:int}/queue")] public Task<IActionResult> Queue(int poolId, [FromBody] SetQueueRequest req) => Run(a => _draft.SetQueue(poolId, a, req.CompetitorIds));
+        [HttpPut("pools/{poolId:int}/autodraft/{on:bool}")] public Task<IActionResult> AutoDraft(int poolId, bool on) => Run(a => _draft.SetAutoDraft(poolId, a, on));
+
         [HttpPut("pools/{poolId:int}/order")] public Task<IActionResult> Order(int poolId, [FromBody] SetOrderRequest req) => Run(a => _draft.SetOrder(poolId, a, req));
         [HttpPost("pools/{poolId:int}/start")] public Task<IActionResult> Start(int poolId) => Run(a => _draft.Start(poolId, a));
         [HttpPost("pools/{poolId:int}/pause")] public Task<IActionResult> Pause(int poolId) => Run(a => _draft.Pause(poolId, a));

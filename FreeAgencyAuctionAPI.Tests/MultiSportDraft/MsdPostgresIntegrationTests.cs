@@ -94,6 +94,31 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
         }
 
         [PostgresFact]
+        public async Task Queue_int_array_round_trips_and_autodraft_picks_from_it_under_the_lock()
+        {
+            var (poolId, owners) = await Setup();
+            var (draft, _, _, db) = Services();
+            await using var _d = db;
+            var a = new MsdActor(owners[0], true);
+            var q = (await draft.GetField(poolId)).Data as System.Collections.Generic.List<FieldCompetitorDto>;
+            var wanted = q!.Where(f => f.SportLeagueId == q![0].SportLeagueId).Skip(3).Take(3).Select(f => f.CompetitorId).ToList();
+            Assert.True((await draft.SetQueue(poolId, a, wanted)).Ok);
+
+            await using (var fresh = Ctx())
+                Assert.Equal(wanted, fresh.PoolUsers.Single(p => p.PoolId == poolId && p.OwnerId == owners[0]).DraftQueue);
+
+            // admin is on the clock (pick 1): turning autodraft on arms the clock to now; the worker path picks queue #1
+            Assert.True((await draft.SetAutoDraft(poolId, a, true)).Ok);
+            var (draft2, _, _, db2) = Services();
+            await using var _d2 = db2;
+            Assert.True(await draft2.AutopickIfExpired(poolId, DateTime.UtcNow.AddSeconds(1)));
+            await using var check = Ctx();
+            var pick = check.DraftPicks.Single(p => p.PoolId == poolId && p.OverallPick == 1);
+            Assert.Equal(wanted[0], pick.CompetitorId);
+            Assert.True(pick.IsAutopick);
+        }
+
+        [PostgresFact]
         public async Task Concurrent_picks_for_the_same_slot_only_one_wins()
         {
             var (poolId, owners) = await Setup();

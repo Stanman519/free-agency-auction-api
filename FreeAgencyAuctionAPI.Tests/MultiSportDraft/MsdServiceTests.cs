@@ -438,5 +438,149 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
                 new List<FieldEntryRequest> { new() { CompetitorId = 101, DefaultRank = 5, DisplayName = "" } })).Ok);
             Assert.Null(h.Db.SeasonCompetitors.Single(x => x.SeasonId == h.BigSeason && x.CompetitorId == 101).DisplayName);
         }
+        // ───────── Queue / autodraft ─────────
+
+        private static int Pu(Harness h, int poolId, int owner) => h.Db.PoolUsers.Single(p => p.PoolId == poolId && p.OwnerId == owner).Id;
+        private static DateTime ExpiresUtc(Harness h) => DateTime.SpecifyKind(h.Db.DraftContests.Single().ClockExpiresAt!.Value, DateTimeKind.Utc);
+        private static async Task Pick(Harness h, int poolId, int owner, int overall, int comp) =>
+            Assert.True((await h.Draft.MakePick(poolId, h.A(owner), new MakePickRequest { OverallPick = overall, CompetitorId = comp })).Ok);
+        private static global::FreeAgencyAuctionAPI.MultiSportDraft.DraftPick PickAt(Harness h, int overall) => h.Db.DraftPicks.Single(p => p.OverallPick == overall);
+
+        [Fact]
+        public async Task Expired_clock_takes_first_available_queued_team_not_best_ranked()
+        {
+            var h = Build(nameof(Expired_clock_takes_first_available_queued_team_not_best_ranked));
+            var poolId = await CreateStartedPool(h);
+            Assert.True((await h.Draft.SetQueue(poolId, h.A(Bob), new List<int> { 105, 107 })).Ok);
+            await Pick(h, poolId, Admin, 1, 105); // takes Bob's #1
+
+            h.Now = ExpiresUtc(h).AddSeconds(1);
+            Assert.True(await h.Draft.AutopickIfExpired(poolId, h.Now));
+            var p = PickAt(h, 2);
+            Assert.Equal(107, p.CompetitorId); // queue #2, not best-ranked 101
+            Assert.True(p.IsAutopick);
+            Assert.Contains(h.Db.GameAuditLogs, a => a.Action == "draft.autopick" && a.Payload.Contains("\"queue\""));
+        }
+
+        [Fact]
+        public async Task Queue_skips_illegal_pick_and_falls_back_when_all_taken()
+        {
+            var h = Build(nameof(Queue_skips_illegal_pick_and_falls_back_when_all_taken));
+            var poolId = await CreateStartedPool(h);
+            // small league: 3 teams, 3 members each needing 1 → a second small team for Admin is illegal
+            Assert.True((await h.Draft.SetQueue(poolId, h.A(Admin), new List<int> { 202, 106 })).Ok);
+            Assert.True((await h.Draft.SetQueue(poolId, h.A(Cat), new List<int> { 103 })).Ok);
+            await Pick(h, poolId, Admin, 1, 201);
+            await Pick(h, poolId, Bob, 2, 103); // Cat's only queued team
+            h.Now = ExpiresUtc(h).AddSeconds(1);
+            Assert.True(await h.Draft.AutopickIfExpired(poolId, h.Now)); // Cat: queue all taken → normal autopick
+            Assert.Equal(101, PickAt(h, 3).CompetitorId);
+            Assert.Contains(h.Db.GameAuditLogs, a => a.Action == "draft.autopick" && a.Payload.Contains("\"auto\""));
+            await Pick(h, poolId, Cat, 4, 102);
+            await Pick(h, poolId, Bob, 5, 104);
+            h.Now = ExpiresUtc(h).AddSeconds(1);
+            Assert.True(await h.Draft.AutopickIfExpired(poolId, h.Now)); // Admin: 202 illegal → 106
+            Assert.Equal(106, PickAt(h, 6).CompetitorId);
+        }
+
+        [Fact]
+        public async Task Autodraft_member_coming_up_gets_deadline_now_and_worker_wakes_now()
+        {
+            var h = Build(nameof(Autodraft_member_coming_up_gets_deadline_now_and_worker_wakes_now));
+            var poolId = await CreateStartedPool(h);
+            Assert.True((await h.Draft.SetAutoDraft(poolId, h.A(Bob), true)).Ok);
+            Assert.True((await h.Draft.SetQueue(poolId, h.A(Bob), new List<int> { 302 })).Ok);
+            h.Clock.Take();
+            await Pick(h, poolId, Admin, 1, 101);
+            Assert.Equal(h.Now, ExpiresUtc(h));
+            Assert.Equal(h.Now, h.Clock.Peek().Next);
+
+            Assert.True(await h.Draft.AutopickIfExpired(poolId, h.Now));
+            Assert.Equal(302, PickAt(h, 2).CompetitorId);
+            Assert.Equal(h.Now.AddMinutes(h.Db.DraftContests.Single().PickClockMinutes), ExpiresUtc(h)); // Cat: normal clock
+            Assert.True(State(h, poolId).Members.Single(m => m.OwnerId == Bob).AutoDraft);
+        }
+
+        [Fact]
+        public async Task Autodraft_chain_runs_through_consecutive_autodrafters()
+        {
+            var h = Build(nameof(Autodraft_chain_runs_through_consecutive_autodrafters));
+            var poolId = await CreateStartedPool(h);
+            Assert.True((await h.Draft.SetAutoDraft(poolId, h.A(Bob), true)).Ok);
+            Assert.True((await h.Draft.SetAutoDraft(poolId, h.A(Cat), true)).Ok);
+            await Pick(h, poolId, Admin, 1, 101);
+            for (var i = 0; i < 4; i++) Assert.True(await h.Draft.AutopickIfExpired(poolId, h.Now)); // B, C, C, B
+            Assert.Equal(6, h.Db.DraftContests.Single().CurrentPick);   // Admin up, manual
+            Assert.False(await h.Draft.AutopickIfExpired(poolId, h.Now));
+            Assert.True(h.Db.DraftPicks.Where(p => p.OverallPick >= 2).All(p => p.IsAutopick));
+        }
+
+        [Fact]
+        public async Task Turning_autodraft_on_while_on_the_clock_picks_now()
+        {
+            var h = Build(nameof(Turning_autodraft_on_while_on_the_clock_picks_now));
+            var poolId = await CreateStartedPool(h);
+            h.Clock.Take(); h.Notifier.Invocations.Clear();
+            h.Now = h.Now.AddMinutes(5);
+            Assert.True((await h.Draft.SetAutoDraft(poolId, h.A(Admin), true)).Ok);
+            Assert.Equal(h.Now, ExpiresUtc(h));
+            Assert.Equal(h.Now, h.Clock.Peek().Next);
+            h.Notifier.Verify(n => n.DraftChanged(poolId), Times.Once);
+            Assert.True(await h.Draft.AutopickIfExpired(poolId, h.Now));
+            Assert.Equal(Admin, h.Db.PoolUsers.Single(p => p.Id == PickAt(h, 1).PoolUserId).OwnerId);
+        }
+
+        [Fact]
+        public async Task Undo_back_to_autodraft_member_turns_autodraft_off()
+        {
+            var h = Build(nameof(Undo_back_to_autodraft_member_turns_autodraft_off));
+            var poolId = await CreateStartedPool(h);
+            Assert.True((await h.Draft.SetAutoDraft(poolId, h.A(Bob), true)).Ok);
+            await Pick(h, poolId, Admin, 1, 101);
+            Assert.True(await h.Draft.AutopickIfExpired(poolId, h.Now));
+            Assert.True((await h.Draft.Undo(poolId, h.A(Admin))).Ok);
+            Assert.False(h.Db.PoolUsers.Single(p => p.OwnerId == Bob).AutoDraft);
+            Assert.Equal(2, h.Db.DraftContests.Single().CurrentPick);
+            Assert.True(ExpiresUtc(h) > h.Now); // normal clock, no instant re-pick
+            Assert.False(await h.Draft.AutopickIfExpired(poolId, h.Now));
+        }
+
+        [Fact]
+        public async Task SetQueue_validates_dedupes_is_private_and_never_broadcasts()
+        {
+            var h = Build(nameof(SetQueue_validates_dedupes_is_private_and_never_broadcasts));
+            var poolId = await CreateStartedPool(h);
+            h.Notifier.Invocations.Clear();
+            Assert.Equal(403, (await h.Draft.SetQueue(poolId, h.A(Dan), new List<int> { 101 })).Status);
+            Assert.Equal(400, (await h.Draft.SetQueue(poolId, h.A(Bob), new List<int> { 101, 999 })).Status);
+            Assert.Equal(400, (await h.Draft.SetQueue(poolId, h.A(Bob), Enumerable.Range(1, MsdDraftService.MaxQueue + 1).ToList())).Status);
+            Assert.True((await h.Draft.SetQueue(poolId, h.A(Bob), new List<int> { 103, 101, 103, 201 })).Ok);
+            Assert.Equal(new List<int> { 103, 101, 201 }, h.Db.PoolUsers.Single(p => p.OwnerId == Bob).DraftQueue);
+            h.Notifier.Verify(n => n.DraftChanged(It.IsAny<int>()), Times.Never);
+
+            await Pick(h, poolId, Admin, 1, 101);
+            Assert.Equal(new List<int> { 103, 201 }, State(h, poolId, Bob).MyQueue); // taken dropped
+            Assert.Empty(State(h, poolId, Cat).MyQueue);                              // not someone else's
+            Assert.Equal(new List<int> { 103, 201 }, State(h, poolId, Bob).MyQueue);
+            Assert.True((await h.Draft.SetQueue(poolId, h.A(Bob), new List<int>())).Ok);
+            Assert.Empty(h.Db.PoolUsers.Single(p => p.OwnerId == Bob).DraftQueue);
+
+            h.Db.DraftContests.Single().Status = MsdConstants.Status.Drafted;
+            h.Db.SaveChanges();
+            Assert.Equal(409, (await h.Draft.SetQueue(poolId, h.A(Bob), new List<int> { 102 })).Status);
+            Assert.Equal(409, (await h.Draft.SetAutoDraft(poolId, h.A(Bob), true)).Status);
+        }
+
+        [Fact]
+        public async Task Queue_can_be_set_in_lobby_before_start()
+        {
+            var h = Build(nameof(Queue_can_be_set_in_lobby_before_start));
+            await h.Pools.Create(h.A(Admin), new CreatePoolRequest { Name = "x", Year = Year, Rounds = 4 });
+            var poolId = h.Db.DraftContests.Single().PoolId;
+            Assert.True((await h.Draft.SetQueue(poolId, h.A(Admin), new List<int> { 301, 101 })).Ok);
+            Assert.True((await h.Draft.SetAutoDraft(poolId, h.A(Admin), true)).Ok);
+            Assert.Null(h.Db.DraftContests.Single().ClockExpiresAt); // no clock in setup
+            Assert.Equal(new List<int> { 301, 101 }, State(h, poolId).MyQueue);
+        }
     }
 }

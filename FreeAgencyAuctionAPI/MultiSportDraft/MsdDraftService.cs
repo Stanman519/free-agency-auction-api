@@ -33,6 +33,8 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         Task<MsdResult> Undo(int poolId, MsdActor actor);
         Task<MsdResult> ReplaceMember(int poolId, int poolUserId, MsdActor actor, ReplaceMemberRequest req);
         Task<MsdResult> UpdateSettings(int poolId, MsdActor actor, PoolSettingsRequest req);
+        Task<MsdResult> SetQueue(int poolId, MsdActor actor, List<int> competitorIds);
+        Task<MsdResult> SetAutoDraft(int poolId, MsdActor actor, bool on);
     }
 
     public class MsdDraftService : IMsdDraftService
@@ -136,12 +138,43 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             catch (Exception) { return TimeZoneInfo.Utc; }
         }
 
+        private DateTime? _pendingWake;
+
         private void StartClock(DraftContest c, DateTime now, TimeSpan? duration = null)
         {
             c.ClockStartedAt = now;
             c.ClockExpiresAt = PickClock.Deadline(now, duration ?? TimeSpan.FromMinutes(c.PickClockMinutes), c.QuietStart, c.QuietEnd, Tz(c));
             c.PausedRemainingSec = null;
-            _clock?.Schedule(c.ClockExpiresAt.Value); // before commit is fine: an early wake on a rolled-back tx just finds nothing due
+            QueueWake(c.ClockExpiresAt.Value);
+        }
+
+        /// <summary>
+        /// Clock for whoever is now on the clock. Autodraft members get a deadline of now (ignores quiet hours), so the
+        /// clock worker picks for them right away: no extra timer or polling, same path as an expired clock.
+        /// </summary>
+        private void ArmClock(Loaded l, DateTime now, TimeSpan? duration = null)
+        {
+            var c = l.Contest;
+            if (l.OnTheClock() is { AutoDraft: true })
+            {
+                c.ClockStartedAt = now;
+                c.ClockExpiresAt = now;
+                c.PausedRemainingSec = null;
+                QueueWake(now);
+            }
+            else StartClock(c, now, duration);
+        }
+
+        private void QueueWake(DateTime dueUtc) => _pendingWake = _pendingWake == null || dueUtc < _pendingWake ? dueUtc : _pendingWake;
+
+        /// <summary>
+        /// Tell the clock worker after commit: a wake before commit would read the old deadline and, for an
+        /// autodraft deadline of "now", sleep until the old one.
+        /// </summary>
+        private void FlushWake()
+        {
+            if (_pendingWake is DateTime due) _clock?.Schedule(due);
+            _pendingWake = null;
         }
 
         private void Audit(int poolId, MsdActor actor, string action, object payload) =>
@@ -209,6 +242,8 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                 ViewerPoolUserId = me?.Id,
                 ViewerIsCommissioner = me?.IsCommissioner ?? false,
                 ViewerIsAdmin = viewer?.IsAdmin ?? false,
+                MyQueue = me == null ? new() : me.DraftQueue.Where(id => !l.Snapshot.IsTaken(id)).ToList(),
+                MyAutoDraft = me?.AutoDraft ?? false,
                 Members = l.Members.OrderBy(m => m.DraftSlot ?? int.MaxValue).ThenBy(m => m.Id).Select(m => new DraftMemberDto
                 {
                     PoolUserId = m.Id,
@@ -217,6 +252,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                     Avatar = ownerById.TryGetValue(m.OwnerId, out var o2) ? o2.Avatar : null,
                     Slot = m.DraftSlot,
                     IsCommissioner = m.IsCommissioner,
+                    AutoDraft = m.AutoDraft,
                     PicksMade = l.Snapshot.PicksMade(m.Id),
                     Unfilled = l.Snapshot.Unfilled(m.Id).ToDictionary(kv => kv.Key, kv => kv.Value)
                 }).ToList(),
@@ -281,8 +317,9 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             if (!isSelf && !CanCommish(l, actor)) return MsdResult.Forbidden("It's not your pick.");
 
             var result = await Commit(l, onClock, req.CompetitorId, isAutopick: false, madeBy: isSelf ? null : actor.OwnerId, actor);
-            if (!result.Ok) return result;
+            if (!result.Ok) { _pendingWake = null; return result; }
             if (tx != null) await tx.CommitAsync();
+            FlushWake();
             await AfterPick(l, onClock, req.CompetitorId, isAutopick: false);
             return result;
         }
@@ -296,20 +333,22 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             if (c.Status != MsdConstants.Status.Drafting || c.ClockExpiresAt == null || AsUtc(c.ClockExpiresAt.Value) > AsUtc(nowUtc)) return false;
             var onClock = l.OnTheClock();
             if (onClock == null) return false;
-            var choice = Autopicker.Choose(l.Snapshot, onClock.Id);
+            var (choice, fromQueue) = QueuePicker.Choose(l.Snapshot, onClock.Id, onClock.DraftQueue);
             if (choice == null)
             {
                 _logger.LogError("Autopick found no legal pick for pool {PoolId} pick {Pick}", poolId, c.CurrentPick);
                 return false;
             }
-            var result = await Commit(l, onClock, choice.CompetitorId, isAutopick: true, madeBy: null, MsdActor.System);
-            if (!result.Ok) return false;
+            var result = await Commit(l, onClock, choice.CompetitorId, isAutopick: true, madeBy: null, MsdActor.System,
+                source: fromQueue ? "queue" : (onClock.AutoDraft ? "autodraft" : "auto"));
+            if (!result.Ok) { _pendingWake = null; return false; }
             if (tx != null) await tx.CommitAsync();
+            FlushWake();
             await AfterPick(l, onClock, choice.CompetitorId, isAutopick: true);
             return true;
         }
 
-        private async Task<MsdResult> Commit(Loaded l, PoolUser picker, int competitorId, bool isAutopick, int? madeBy, MsdActor actor)
+        private async Task<MsdResult> Commit(Loaded l, PoolUser picker, int competitorId, bool isAutopick, int? madeBy, MsdActor actor, string? source = null)
         {
             var c = l.Contest;
             var check = PickValidator.Validate(l.Snapshot, picker.Id, competitorId);
@@ -333,7 +372,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             });
             if (madeBy != null || isAutopick)
                 Audit(c.PoolId, actor, isAutopick ? "draft.autopick" : "draft.pick-for-member",
-                    new { overallPick = c.CurrentPick, pooluserid = picker.Id, competitorId });
+                    new { overallPick = c.CurrentPick, pooluserid = picker.Id, competitorId, source });
 
             var total = SnakeOrder.TotalPicks(l.Members.Count, c.Rounds);
             c.CurrentPick++;
@@ -343,7 +382,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                 c.ClockStartedAt = null;
                 c.ClockExpiresAt = null;
             }
-            else StartClock(c, now);
+            else ArmClock(l, now);
 
             try { await _db.SaveChangesAsync(); }
             catch (DbUpdateException e) when (IsUniqueViolation(e))
@@ -445,10 +484,11 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
 
             c.Status = MsdConstants.Status.Drafting;
             c.CurrentPick = 1;
-            StartClock(c, _now());
+            ArmClock(l, _now());
             Audit(poolId, actor, "draft.start", new { members = l.Members.Count, c.Rounds });
             await _db.SaveChangesAsync();
             if (tx != null) await tx.CommitAsync();
+            FlushWake();
             await _notifier.DraftChanged(poolId);
             var names = await OwnerNames(l.Members.Select(m => m.OwnerId));
             var first = l.OnTheClock();
@@ -487,10 +527,11 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             if (c.Status != MsdConstants.Status.Paused) return MsdResult.Conflict("Draft isn't paused.");
             var remaining = TimeSpan.FromSeconds(c.PausedRemainingSec ?? c.PickClockMinutes * 60);
             c.Status = MsdConstants.Status.Drafting;
-            StartClock(c, _now(), remaining);
+            ArmClock(l, _now(), remaining);
             Audit(poolId, actor, "draft.resume", new { c.CurrentPick, remainingSec = (int)remaining.TotalSeconds });
             await _db.SaveChangesAsync();
             if (tx != null) await tx.CommitAsync();
+            FlushWake();
             await _notifier.DraftChanged(poolId);
             return MsdResult.Success();
         }
@@ -509,17 +550,73 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
 
             _db.DraftPicks.Remove(last);
             c.CurrentPick = last.OverallPick;
+            // otherwise autodraft would instantly re-make the pick that was just undone
+            var back = l.OnTheClock();
+            var autodraftOff = back is { AutoDraft: true };
+            if (autodraftOff) back!.AutoDraft = false;
             if (c.Status == MsdConstants.Status.Paused) c.PausedRemainingSec = c.PickClockMinutes * 60;
             else
             {
                 c.Status = MsdConstants.Status.Drafting;
                 StartClock(c, _now());
             }
-            Audit(poolId, actor, "draft.undo", new { last.OverallPick, last.PoolUserId, last.CompetitorId, last.IsAutopick });
+            Audit(poolId, actor, "draft.undo", new { last.OverallPick, last.PoolUserId, last.CompetitorId, last.IsAutopick, autodraftOff });
             await _db.SaveChangesAsync();
             if (tx != null) await tx.CommitAsync();
+            FlushWake();
             await _notifier.DraftChanged(poolId);
             return MsdResult.Success();
+        }
+
+        // ───────── Queue / autodraft (member's own) ─────────
+
+        public const int MaxQueue = 60;
+
+        /// <summary>
+        /// Replace the caller's whole queue (client debounces edits into one call). 1 field check + 1 update.
+        /// No broadcast: the queue is private and every broadcast makes every viewer refetch state.
+        /// </summary>
+        public async Task<MsdResult> SetQueue(int poolId, MsdActor actor, List<int> competitorIds)
+        {
+            var c = await _db.DraftContests.AsNoTracking().FirstOrDefaultAsync(x => x.PoolId == poolId);
+            if (c == null) return MsdResult.NotFound();
+            if (c.Status is MsdConstants.Status.Drafted or MsdConstants.Status.Final) return MsdResult.Conflict("The draft is over.");
+            var me = await _db.PoolUsers.FirstOrDefaultAsync(pu => pu.PoolId == poolId && pu.OwnerId == actor.OwnerId);
+            if (me == null) return MsdResult.Forbidden("Join this pool first.");
+
+            var ids = (competitorIds ?? new()).Distinct().ToList();
+            if (ids.Count > MaxQueue) return MsdResult.BadRequest($"Queue is limited to {MaxQueue}.");
+            if (ids.Count > 0)
+            {
+                var seasonIds = await _db.DraftContestSeasons.Where(s => s.PoolId == poolId).Select(s => s.SeasonId).ToListAsync();
+                var inField = await _db.SeasonCompetitors.Where(sc => seasonIds.Contains(sc.SeasonId) && ids.Contains(sc.CompetitorId))
+                    .Select(sc => sc.CompetitorId).Distinct().ToListAsync();
+                var bad = ids.Except(inField).ToList();
+                if (bad.Count > 0) return MsdResult.BadRequest("Some of those aren't draftable in this pool.");
+            }
+            me.DraftQueue = ids;
+            await _db.SaveChangesAsync();
+            return MsdResult.Success(ids);
+        }
+
+        public async Task<MsdResult> SetAutoDraft(int poolId, MsdActor actor, bool on)
+        {
+            await using var tx = await LockAsync(poolId);
+            var l = await Load(poolId);
+            if (l == null) return MsdResult.NotFound();
+            var me = l.Members.FirstOrDefault(m => m.OwnerId == actor.OwnerId);
+            if (me == null) return MsdResult.Forbidden("Join this pool first.");
+            if (l.Contest.Status is MsdConstants.Status.Drafted or MsdConstants.Status.Final) return MsdResult.Conflict("The draft is over.");
+            if (me.AutoDraft == on) return MsdResult.Success(new { autoDraft = on });
+            me.AutoDraft = on;
+            // already on the clock → pick now
+            if (on && l.Contest.Status == MsdConstants.Status.Drafting && l.OnTheClock()?.Id == me.Id) ArmClock(l, _now());
+            Audit(poolId, actor, on ? "draft.autodraft-on" : "draft.autodraft-off", new { pooluserid = me.Id });
+            await _db.SaveChangesAsync();
+            if (tx != null) await tx.CommitAsync();
+            FlushWake();
+            await _notifier.DraftChanged(poolId);
+            return MsdResult.Success(new { autoDraft = on });
         }
 
         public async Task<MsdResult> ReplaceMember(int poolId, int poolUserId, MsdActor actor, ReplaceMemberRequest req)

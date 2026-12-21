@@ -12,6 +12,10 @@ namespace FreeAgencyAuctionAPI
         public int? DraftSlot { get; set; }
         public bool IsCommissioner { get; set; }
         public int? ManualTiebreak { get; set; }
+        /// <summary>Private pick queue (competitor ids, best first). Used when the clock expires or autodraft is on.</summary>
+        public List<int> DraftQueue { get; set; } = new();
+        /// <summary>Pick from the queue as soon as this member is on the clock.</summary>
+        public bool AutoDraft { get; set; }
     }
 
     public partial class AuctionContext
@@ -40,6 +44,8 @@ namespace FreeAgencyAuctionAPI
                 e.Property(x => x.DraftSlot).HasColumnName("draftslot");
                 e.Property(x => x.IsCommissioner).HasColumnName("iscommissioner");
                 e.Property(x => x.ManualTiebreak).HasColumnName("manualtiebreak");
+                e.Property(x => x.DraftQueue).HasColumnName("draftqueue");
+                e.Property(x => x.AutoDraft).HasColumnName("autodraft");
             });
 
             mb.Entity<SportLeague>(e =>

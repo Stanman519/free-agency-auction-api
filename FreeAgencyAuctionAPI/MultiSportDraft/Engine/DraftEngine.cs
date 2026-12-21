@@ -174,6 +174,24 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft.Engine
         }
     }
 
+    public static class QueuePicker
+    {
+        /// <summary>
+        /// First queued competitor that is still available and legal for this member; else the normal autopick.
+        /// FromQueue says which, for the audit log.
+        /// </summary>
+        public static (FieldCompetitor? Pick, bool FromQueue) Choose(DraftSnapshot s, int poolUserId, IReadOnlyList<int>? queue)
+        {
+            foreach (var id in queue ?? Array.Empty<int>())
+            {
+                if (s.IsTaken(id) || !PickValidator.Validate(s, poolUserId, id).Ok) continue;
+                var f = s.Field.FirstOrDefault(x => x.CompetitorId == id);
+                if (f != null) return (f, true);
+            }
+            return (Autopicker.Choose(s, poolUserId), false);
+        }
+    }
+
     public static class Autopicker
     {
         /// <summary>

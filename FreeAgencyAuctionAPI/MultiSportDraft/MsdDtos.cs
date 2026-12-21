@@ -39,6 +39,9 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         public int? ViewerPoolUserId { get; set; }
         public bool ViewerIsCommissioner { get; set; }
         public bool ViewerIsAdmin { get; set; }
+        /// <summary>Viewer's own queue, already-taken ids dropped. Never other members'.</summary>
+        public List<int> MyQueue { get; set; } = new();
+        public bool MyAutoDraft { get; set; }
         public List<DraftMemberDto> Members { get; set; } = new();
         public List<DraftLeagueDto> Leagues { get; set; } = new();
         public List<DraftPickDto> Picks { get; set; } = new();
@@ -54,6 +57,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         public string? Avatar { get; set; }
         public int? Slot { get; set; }
         public bool IsCommissioner { get; set; }
+        public bool AutoDraft { get; set; }
         public int PicksMade { get; set; }
         /// <summary>sportLeagueId → picks still owed.</summary>
         public Dictionary<int, int> Unfilled { get; set; } = new();
@@ -149,6 +153,11 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                 OddsUpdatedAt = r.Sc.OddsUpdatedAt
             }).ToList();
         }
+    }
+
+    public class SetQueueRequest
+    {
+        public List<int> CompetitorIds { get; set; } = new();
     }
 
     public class MakePickRequest
