@@ -129,9 +129,9 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
 
             // Season id == league id in this fixture.
             var rows = ContestStandingsCalculator.Compute(
-                members.Select(m => new StandingMember(m.PoolUserId, null)),
+                members.Select(m => new StandingMember(m.PoolUserId)),
                 picks.Select((p, i) => new StandingPick(p.PoolUserId, i / memberCount + 1, p.SportLeagueId, p.CompetitorId)),
-                placements, Tables.Standard, rounds);
+                placements, Tables.Standard);
 
             var draftedIds = picks.Select(p => (p.SportLeagueId, p.CompetitorId)).ToHashSet();
             var expected = placements.Where(kv => draftedIds.Contains(kv.Key))

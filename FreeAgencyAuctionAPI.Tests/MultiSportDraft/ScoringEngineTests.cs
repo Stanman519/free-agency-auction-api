@@ -165,9 +165,9 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
         {
             var placements = P((1, 10, 1, 1), (1, 11, 2, 2));
             var rows = ContestStandingsCalculator.Compute(
-                new[] { new StandingMember(1, null), new StandingMember(2, null) },
+                new[] { new StandingMember(1), new StandingMember(2) },
                 new[] { new StandingPick(1, 1, 1, 11), new StandingPick(2, 1, 1, 12) },
-                placements, Tables.Standard, 1);
+                placements, Tables.Standard);
             Assert.Equal(50m, rows.Single(r => r.PoolUserId == 1).Points);
             Assert.Equal(0m, rows.Single(r => r.PoolUserId == 2).Points);
         }
@@ -178,41 +178,61 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
             // M1: champion (80). M2: 50 + 30 = 80 → M1 wins on champions.
             var placements = P((1, 1, 1, 1), (1, 2, 2, 2), (2, 3, 3, 4));
             var rows = ContestStandingsCalculator.Compute(
-                new[] { new StandingMember(1, null), new StandingMember(2, null) },
+                new[] { new StandingMember(1), new StandingMember(2) },
                 new[] { new StandingPick(1, 1, 1, 1), new StandingPick(2, 1, 1, 2), new StandingPick(2, 2, 2, 3) },
-                placements, Tables.Standard, 2);
+                placements, Tables.Standard);
             Assert.Equal(1, rows[0].PoolUserId);
             Assert.Equal(1, rows[0].Rank);
             Assert.Equal(2, rows[1].Rank);
         }
 
         [Fact]
-        public void Tiebreak_points_by_round()
+        public void Tiebreak_nfl_points_after_place_counts()
         {
-            // Both have one runner-up (50). M2's came in round 1, M1's in round 2 → M2 ahead.
-            var placements = P((1, 1, 2, 2), (2, 2, 2, 2));
+            // Both 50 total, one runner-up each. M2's runner-up is in the NFL (season 9) → M2 ahead.
+            var placements = P((1, 1, 2, 2), (9, 2, 2, 2));
             var rows = ContestStandingsCalculator.Compute(
-                new[] { new StandingMember(1, null), new StandingMember(2, null) },
-                new[] { new StandingPick(1, 2, 1, 1), new StandingPick(2, 1, 2, 2) },
-                placements, Tables.Standard, 2);
+                new[] { new StandingMember(1), new StandingMember(2) },
+                new[] { new StandingPick(1, 1, 1, 1), new StandingPick(2, 2, 9, 2) },
+                placements, Tables.Standard, new HashSet<int> { 9 });
             Assert.Equal(2, rows[0].PoolUserId);
+            Assert.Equal(50m, rows[0].TiebreakPoints);
+            Assert.Equal(new[] { 1, 2 }, rows.Select(r => r.Rank).ToArray());
         }
 
         [Fact]
-        public void Manual_tiebreak_then_shared_rank()
+        public void Tiebreak_place_counts_beat_nfl_points()
+        {
+            // M1: champion elsewhere (80). M2: NFL runner-up 50 + 3rd-4th 30 = 80. M1 wins on champions despite 0 NFL pts.
+            var placements = P((1, 1, 1, 1), (9, 2, 2, 2), (1, 3, 3, 4));
+            var rows = ContestStandingsCalculator.Compute(
+                new[] { new StandingMember(1), new StandingMember(2) },
+                new[] { new StandingPick(1, 1, 1, 1), new StandingPick(2, 1, 9, 2), new StandingPick(2, 2, 1, 3) },
+                placements, Tables.Standard, new HashSet<int> { 9 });
+            Assert.Equal(1, rows[0].PoolUserId);
+        }
+
+        [Fact]
+        public void Tied_on_everything_shares_rank()
         {
             var placements = P((1, 1, 3, 4), (1, 2, 3, 4));
             var picks = new[] { new StandingPick(1, 1, 1, 1), new StandingPick(2, 1, 1, 2), new StandingPick(3, 1, 1, 3) };
-            var shared = ContestStandingsCalculator.Compute(
-                new[] { new StandingMember(1, null), new StandingMember(2, null), new StandingMember(3, null) },
-                picks, placements, Tables.Standard, 1);
-            Assert.Equal(new[] { 1, 1, 3 }, shared.Select(r => r.Rank).ToArray());
+            var rows = ContestStandingsCalculator.Compute(
+                new[] { new StandingMember(1), new StandingMember(2), new StandingMember(3) },
+                picks, placements, Tables.Standard, new HashSet<int> { 9 });
+            Assert.Equal(new[] { 1, 1, 3 }, rows.Select(r => r.Rank).ToArray());
+        }
 
-            var manual = ContestStandingsCalculator.Compute(
-                new[] { new StandingMember(1, 2), new StandingMember(2, 1), new StandingMember(3, null) },
-                picks, placements, Tables.Standard, 1);
-            Assert.Equal(2, manual[0].PoolUserId);
-            Assert.Equal(new[] { 1, 2, 3 }, manual.Select(r => r.Rank).ToArray());
+        [Fact]
+        public void Nfl_tiebreak_uses_penalized_points()
+        {
+            // Undrafted NFL champ (5) halves the drafted runner-up (6): NFL tiebreak counts the 25 actually scored.
+            var placements = P((9, 5, 1, 1), (9, 6, 2, 2));
+            var rows = ContestStandingsCalculator.Compute(
+                new[] { new StandingMember(1) },
+                new[] { new StandingPick(1, 1, 9, 6) },
+                placements, Tables.Standard, new HashSet<int> { 9 }, undraftedPenalty: true);
+            Assert.Equal(25m, rows[0].TiebreakPoints);
         }
 
         // NFL-ish: undrafted 20 lost in semis (3-4). Drafted 21 lost the other semi (3-4), 22 lost divisional (5-8),
@@ -221,12 +241,12 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
             P((1, 23, 1, 1), (1, 20, 3, 4), (1, 21, 3, 4), (1, 22, 5, 8), (1, 24, 9, 14));
         private static readonly StandingPick[] NflPicks =
             { new(1, 1, 1, 21), new(1, 2, 1, 22), new(2, 1, 1, 23), new(2, 2, 1, 24) };
-        private static readonly StandingMember[] Two = { new(1, null), new(2, null) };
+        private static readonly StandingMember[] Two = { new(1), new(2) };
 
         [Fact]
         public void Penalty_off_scores_actual_places()
         {
-            var rows = ContestStandingsCalculator.Compute(Two, NflPicks, Nfl, Tables.Standard, 2);
+            var rows = ContestStandingsCalculator.Compute(Two, NflPicks, Nfl, Tables.Standard);
             var m1 = rows.Single(r => r.PoolUserId == 1);
             Assert.Equal(30m + 20m, m1.Points);
             Assert.All(m1.Picks, p => Assert.Null(p.BehindUndraftedId));
@@ -235,7 +255,7 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
         [Fact]
         public void Penalty_halves_teams_a_full_round_behind_undrafted_same_round_untouched()
         {
-            var rows = ContestStandingsCalculator.Compute(Two, NflPicks, Nfl, Tables.Standard, 2, undraftedPenalty: true);
+            var rows = ContestStandingsCalculator.Compute(Two, NflPicks, Nfl, Tables.Standard, undraftedPenalty: true);
             var m1 = rows.Single(r => r.PoolUserId == 1);
             var semi = m1.Picks.Single(p => p.Pick.CompetitorId == 21);
             var div = m1.Picks.Single(p => p.Pick.CompetitorId == 22);
@@ -255,8 +275,8 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
         {
             // Undrafted champion (30) and undrafted runner-up (31) both ahead of drafted semifinalist 32.
             var pl = P((1, 30, 1, 1), (1, 31, 2, 2), (1, 32, 3, 4));
-            var rows = ContestStandingsCalculator.Compute(new[] { new StandingMember(1, null) },
-                new[] { new StandingPick(1, 1, 1, 32) }, pl, Tables.Standard, 1, undraftedPenalty: true);
+            var rows = ContestStandingsCalculator.Compute(new[] { new StandingMember(1) },
+                new[] { new StandingPick(1, 1, 1, 32) }, pl, Tables.Standard, undraftedPenalty: true);
             var p = rows[0].Picks.Single();
             Assert.Equal(15m, p.Points);
             Assert.Equal(31, p.BehindUndraftedId);
@@ -267,8 +287,8 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
         {
             // Undrafted champion in season 2 doesn't touch season 1.
             var pl = P((2, 40, 1, 1), (1, 41, 2, 2), (2, 42, 2, 2));
-            var rows = ContestStandingsCalculator.Compute(new[] { new StandingMember(1, null) },
-                new[] { new StandingPick(1, 1, 1, 41), new StandingPick(1, 2, 2, 42) }, pl, Tables.Standard, 2, undraftedPenalty: true);
+            var rows = ContestStandingsCalculator.Compute(new[] { new StandingMember(1) },
+                new[] { new StandingPick(1, 1, 1, 41), new StandingPick(1, 2, 2, 42) }, pl, Tables.Standard, undraftedPenalty: true);
             Assert.Equal(50m, rows[0].Picks.Single(x => x.Pick.CompetitorId == 41).Points);
             Assert.Equal(25m, rows[0].Picks.Single(x => x.Pick.CompetitorId == 42).Points);
         }
@@ -279,7 +299,7 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
             // 50 is drafted by member 2, so member 1's runner-up behind it keeps full points.
             var pl = P((1, 50, 1, 1), (1, 51, 2, 2));
             var rows = ContestStandingsCalculator.Compute(Two,
-                new[] { new StandingPick(1, 1, 1, 51), new StandingPick(2, 1, 1, 50) }, pl, Tables.Standard, 1, undraftedPenalty: true);
+                new[] { new StandingPick(1, 1, 1, 51), new StandingPick(2, 1, 1, 50) }, pl, Tables.Standard, undraftedPenalty: true);
             Assert.Equal(50m, rows.Single(r => r.PoolUserId == 1).Points);
         }
     }

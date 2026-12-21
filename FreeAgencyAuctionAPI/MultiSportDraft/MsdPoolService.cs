@@ -236,10 +236,11 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
 
             var placementByKey = placements.ToDictionary(p => (p.SeasonId, p.CompetitorId),
                 p => new Placement(p.CompetitorId, p.PlaceFrom, p.PlaceTo, p.DecidedOn));
+            var nflSeasonIds = seasons.Where(s => s.SportLeague?.Code == "NFL").Select(s => s.Id).ToHashSet();
             var standings = ContestStandingsCalculator.Compute(
-                members.Select(m => new StandingMember(m.Id, m.ManualTiebreak)),
+                members.Select(m => new StandingMember(m.Id)),
                 picks.Select(p => new StandingPick(p.PoolUserId, p.Round, p.SeasonId, p.CompetitorId)),
-                placementByKey, table, contest.Rounds, undraftedPenalty: contest.UndraftedPenalty);
+                placementByKey, table, nflSeasonIds, undraftedPenalty: contest.UndraftedPenalty);
             var behindIds = standings.SelectMany(r => r.Picks).Where(sp => sp.BehindUndraftedId != null)
                 .Select(sp => sp.BehindUndraftedId!.Value).Distinct().ToList();
             var behindNames = behindIds.Count == 0

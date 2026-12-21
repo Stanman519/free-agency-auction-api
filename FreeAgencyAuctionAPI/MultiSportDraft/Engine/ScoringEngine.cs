@@ -148,14 +148,15 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft.Engine
         }
     }
 
-    public sealed record StandingMember(int PoolUserId, int? ManualTiebreak);
+    public sealed record StandingMember(int PoolUserId);
     public sealed record StandingPick(int PoolUserId, int Round, int SeasonId, int CompetitorId);
 
     /// <param name="BehindUndraftedId">Undrafted competitor that finished a full round ahead and cut this pick's points (undrafted-penalty pools).</param>
     public sealed record ScoredPick(StandingPick Pick, Placement? Placement, decimal Points, int? BehindUndraftedId = null);
 
+    /// <param name="TiebreakPoints">Points from the tiebreak seasons (the NFL).</param>
     public sealed record StandingRow(int PoolUserId, decimal Points, int Rank, IReadOnlyList<int> PlaceCounts,
-        IReadOnlyList<decimal> PointsByRound, IReadOnlyList<ScoredPick> Picks);
+        decimal TiebreakPoints, IReadOnlyList<ScoredPick> Picks);
 
     public static class ContestStandingsCalculator
     {
@@ -166,16 +167,15 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft.Engine
         /// undrafted placements simply don't match a pick, so their points are lost and nobody moves up.
         /// undraftedPenalty: a drafted pick placed strictly below (PlaceFrom &gt; PlaceTo) any undrafted competitor in the
         /// same season scores × <see cref="UndraftedPenaltyFactor"/>. Same tier (lost in the same round) is not penalized.
-        /// Tiebreaks: (1) most 1st places, then 2nd… by PlaceFrom; (2) points by draft round 1..R;
-        /// (3) optional custom comparer (owner TBD); (4) commissioner's manual order; else shared rank.
+        /// Tiebreaks: (1) most 1st places, then 2nd… by PlaceFrom; (2) most points from <paramref name="tiebreakSeasonIds"/>
+        /// (the NFL season); else shared rank.
         /// </summary>
         public static IReadOnlyList<StandingRow> Compute(
             IEnumerable<StandingMember> members,
             IEnumerable<StandingPick> picks,
             IReadOnlyDictionary<(int SeasonId, int CompetitorId), Placement> placements,
             IReadOnlyDictionary<int, decimal> placementTable,
-            int rounds,
-            IComparer<StandingRow>? tiebreak3 = null,
+            IReadOnlySet<int>? tiebreakSeasonIds = null,
             bool undraftedPenalty = false)
         {
             var maxPlace = placementTable.Count == 0 ? 0 : placementTable.Keys.Max();
@@ -213,35 +213,27 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft.Engine
                 var placeCounts = Enumerable.Range(1, maxPlace)
                     .Select(place => scored.Count(s => s.Placement != null && s.Points > 0 && s.Placement.PlaceFrom == place))
                     .ToList();
-                var byRound = Enumerable.Range(1, Math.Max(rounds, 0))
-                    .Select(r => scored.Where(s => s.Pick.Round == r).Sum(s => s.Points))
-                    .ToList();
-                return (row: new StandingRow(m.PoolUserId, scored.Sum(s => s.Points), 0, placeCounts, byRound, scored), m.ManualTiebreak);
+                var tiebreakPts = tiebreakSeasonIds == null ? 0m
+                    : scored.Where(s => tiebreakSeasonIds.Contains(s.Pick.SeasonId)).Sum(s => s.Points);
+                return new StandingRow(m.PoolUserId, scored.Sum(s => s.Points), 0, placeCounts, tiebreakPts, scored);
             }).ToList();
 
-            int Cmp((StandingRow row, int? manual) a, (StandingRow row, int? manual) b, bool includeManual)
+            static int Cmp(StandingRow a, StandingRow b)
             {
-                var c = PlacementPoints.Round(b.row.Points).CompareTo(PlacementPoints.Round(a.row.Points));
+                var c = PlacementPoints.Round(b.Points).CompareTo(PlacementPoints.Round(a.Points));
                 if (c != 0) return c;
-                for (var i = 0; i < a.row.PlaceCounts.Count; i++)
-                    if ((c = b.row.PlaceCounts[i].CompareTo(a.row.PlaceCounts[i])) != 0) return c;
-                for (var i = 0; i < a.row.PointsByRound.Count; i++)
-                    if ((c = PlacementPoints.Round(b.row.PointsByRound[i]).CompareTo(PlacementPoints.Round(a.row.PointsByRound[i]))) != 0) return c;
-                if (tiebreak3 != null && (c = tiebreak3.Compare(a.row, b.row)) != 0) return c;
-                if (includeManual && a.manual.HasValue && b.manual.HasValue && (c = a.manual.Value.CompareTo(b.manual.Value)) != 0) return c;
-                return 0;
+                for (var i = 0; i < a.PlaceCounts.Count; i++)
+                    if ((c = b.PlaceCounts[i].CompareTo(a.PlaceCounts[i])) != 0) return c;
+                return PlacementPoints.Round(b.TiebreakPoints).CompareTo(PlacementPoints.Round(a.TiebreakPoints));
             }
 
-            var sorted = rows
-                .OrderBy(x => x, Comparer<(StandingRow row, int? manual)>.Create((a, b) => Cmp(a, b, true)))
-                .ThenBy(x => x.row.PoolUserId)
-                .ToList();
+            var sorted = rows.OrderBy(x => x, Comparer<StandingRow>.Create(Cmp)).ThenBy(x => x.PoolUserId).ToList();
 
             var result = new List<StandingRow>();
             for (var i = 0; i < sorted.Count; i++)
             {
-                var rank = i > 0 && Cmp(sorted[i - 1], sorted[i], true) == 0 ? result[i - 1].Rank : i + 1;
-                result.Add(sorted[i].row with { Rank = rank });
+                var rank = i > 0 && Cmp(sorted[i - 1], sorted[i]) == 0 ? result[i - 1].Rank : i + 1;
+                result.Add(sorted[i] with { Rank = rank });
             }
             return result;
         }
