@@ -594,5 +594,169 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
             Assert.Null(h.Db.DraftContests.Single().ClockExpiresAt); // no clock in setup
             Assert.Equal(new List<int> { 301, 101 }, State(h, poolId).MyQueue);
         }
+
+        // ───────── Co-managers (co-owned team) ─────────
+
+        private static PoolUser Entry(Harness h, int owner) => h.Db.PoolUsers.Single(p => p.OwnerId == owner);
+        private static async Task<int> CreateLobby(Harness h)
+        {
+            Assert.True((await h.Pools.Create(h.A(Admin), new CreatePoolRequest { Name = "Friends", Year = Year, Rounds = 4 })).Ok);
+            var c = h.Db.DraftContests.Single();
+            Assert.True((await h.Pools.Join(h.A(Bob), c.JoinCode)).Ok);
+            Assert.True((await h.Pools.Join(h.A(Cat), c.JoinCode)).Ok);
+            return c.PoolId;
+        }
+
+        [Fact]
+        public async Task CoManager_add_rules_idempotent_conflicts_cap_and_join_blocked()
+        {
+            var h = Build(nameof(CoManager_add_rules_idempotent_conflicts_cap_and_join_blocked));
+            foreach (var id in new[] { 5, 6, 7 }) h.Db.Owners.Add(new OwnerEntity { Ownerid = id, Displayname = $"o{id}", authid = $"auth0|o{id}", Avatar = "" });
+            h.Db.SaveChanges();
+            var poolId = await CreateLobby(h);
+            var bob = Entry(h, Bob).Id;
+            var cat = Entry(h, Cat).Id;
+            h.Notifier.Invocations.Clear();
+
+            Assert.Equal(403, (await h.Pools.AddCoManager(poolId, bob, Dan, h.A(Bob))).Status);   // not commissioner
+            Assert.Equal(404, (await h.Pools.AddCoManager(poolId, 9999, Dan, h.A(Admin))).Status);
+            Assert.Equal(400, (await h.Pools.AddCoManager(poolId, bob, 9999, h.A(Admin))).Status); // unknown owner
+            Assert.True((await h.Pools.AddCoManager(poolId, bob, Dan, h.A(Admin))).Ok);
+            Assert.True((await h.Pools.AddCoManager(poolId, bob, Dan, h.A(Admin))).Ok);           // idempotent
+            Assert.True((await h.Pools.AddCoManager(poolId, bob, Bob, h.A(Admin))).Ok);           // primary: no-op
+            Assert.Equal(new List<int> { Dan }, Entry(h, Bob).CoManagerIds);
+            h.Notifier.Verify(n => n.DraftChanged(poolId), Times.AtLeastOnce());
+            Assert.Single(h.Db.GameAuditLogs.Where(a => a.Action == "pool.add-comanager"));
+
+            var own = await h.Pools.AddCoManager(poolId, bob, Cat, h.A(Admin));                  // has own entry
+            Assert.Equal(409, own.Status);
+            Assert.Contains("own entry", own.Error);
+            var other = await h.Pools.AddCoManager(poolId, cat, Dan, h.A(Admin));                // co-manages Bob's
+            Assert.Equal(409, other.Status);
+            Assert.Contains("another entry", other.Error);
+
+            // Dan can't sneak in as a second entry with the invite code.
+            var members = h.Db.PoolUsers.Count();
+            Assert.True((await h.Pools.Join(h.A(Dan), h.Db.DraftContests.Single().JoinCode)).Ok);
+            Assert.Equal(members, h.Db.PoolUsers.Count());
+
+            // cap
+            Assert.True((await h.Pools.AddCoManager(poolId, bob, 5, h.A(Admin))).Ok);
+            Assert.True((await h.Pools.AddCoManager(poolId, bob, 6, h.A(Admin))).Ok);
+            Assert.Equal(400, (await h.Pools.AddCoManager(poolId, bob, 7, h.A(Admin))).Status);
+
+            // remove
+            Assert.Equal(403, (await h.Pools.RemoveCoManager(poolId, bob, 5, h.A(Bob))).Status);
+            Assert.True((await h.Pools.RemoveCoManager(poolId, bob, 5, h.A(Admin))).Ok);
+            Assert.True((await h.Pools.RemoveCoManager(poolId, bob, 5, h.A(Admin))).Ok);          // already gone: no-op
+            Assert.Equal(new List<int> { Dan, 6 }, Entry(h, Bob).CoManagerIds);
+            Assert.True((await h.Pools.AddCoManager(poolId, cat, 5, h.A(Admin))).Ok);             // free again
+        }
+
+        [Fact]
+        public async Task CoManager_picks_queues_autodrafts_and_sees_the_entry_as_their_own()
+        {
+            var h = Build(nameof(CoManager_picks_queues_autodrafts_and_sees_the_entry_as_their_own));
+            var poolId = await CreateStartedPool(h);   // slots: admin 1, bob 2, cat 3
+            var bob = Entry(h, Bob).Id;
+            Assert.Equal(403, (await h.Pools.Home(poolId, h.A(Dan))).Status);
+            Assert.True((await h.Pools.AddCoManager(poolId, bob, Dan, h.A(Admin))).Ok);
+
+            var st = State(h, poolId, Dan);
+            Assert.Equal(bob, st.ViewerPoolUserId);
+            Assert.False(st.ViewerIsCommissioner);
+            var m = st.Members.Single(x => x.PoolUserId == bob);
+            Assert.Equal("bob & dan", m.DisplayName);
+            Assert.Equal(Dan, m.CoManagers.Single().OwnerId);
+            Assert.Equal("dan", m.CoManagers.Single().DisplayName);
+
+            await Pick(h, poolId, Admin, 1, 101);
+            await Pick(h, poolId, Dan, 2, 102);                                                    // Dan picks for the entry
+            Assert.Equal(bob, PickAt(h, 2).PoolUserId);
+            Assert.Null(PickAt(h, 2).MadeByOwnerId);                                               // not a commissioner pick
+            Assert.False(State(h, poolId).Picks.Single(p => p.OverallPick == 2).ByCommissioner);
+            Assert.Equal(Dan, h.Db.GameAuditLogs.Single(a => a.Action == "draft.pick-by-comanager").ActorOwnerId);
+            Assert.Equal(403, (await h.Draft.MakePick(poolId, h.A(Dan), new MakePickRequest { OverallPick = 3, CompetitorId = 103 })).Status); // Cat's
+
+            // queue + autodraft are the entry's, shared by both
+            Assert.True((await h.Draft.SetQueue(poolId, h.A(Dan), new List<int> { 104, 201 })).Ok);
+            Assert.Equal(new List<int> { 104, 201 }, State(h, poolId, Bob).MyQueue);
+            Assert.True((await h.Draft.SetAutoDraft(poolId, h.A(Dan), true)).Ok);
+            Assert.True(Entry(h, Bob).AutoDraft);
+            Assert.True(State(h, poolId, Bob).MyAutoDraft);
+
+            // lists + home
+            var mine = (List<PoolSummaryDto>)(await h.Pools.MyPools(h.A(Dan))).Data!;
+            Assert.Equal(bob, mine.Single().MyPoolUserId);
+            Assert.False(mine.Single().IsCommissioner);
+            Assert.Null(mine.Single().JoinCode);
+            var home = (PoolHomeDto)(await h.Pools.Home(poolId, h.A(Dan))).Data!;
+            Assert.Equal(bob, home.MyPoolUserId);
+            Assert.False(home.IsCommissioner);
+            Assert.Null(home.JoinCode);
+            Assert.Equal("bob & dan", home.Standings.Single(s => s.PoolUserId == bob).DisplayName);
+            Assert.Equal(3, home.Standings.Count);                                                 // still one entry
+
+            // removed → locked out again, entry and its picks stay with Bob
+            Assert.True((await h.Pools.RemoveCoManager(poolId, bob, Dan, h.A(Admin))).Ok);
+            Assert.Equal(403, (await h.Pools.Home(poolId, h.A(Dan))).Status);
+            Assert.Equal(403, (await h.Draft.SetQueue(poolId, h.A(Dan), new List<int>())).Status);
+            Assert.Equal(403, (await h.Draft.SetAutoDraft(poolId, h.A(Dan), false)).Status);
+            Assert.Empty((List<PoolSummaryDto>)(await h.Pools.MyPools(h.A(Dan))).Data!);
+            Assert.Null(State(h, poolId, Dan).ViewerPoolUserId);
+            Assert.Equal(bob, PickAt(h, 2).PoolUserId);
+        }
+
+        [Fact]
+        public async Task CoManager_of_commissioner_entry_gets_no_commissioner_rights()
+        {
+            var h = Build(nameof(CoManager_of_commissioner_entry_gets_no_commissioner_rights));
+            var poolId = await CreateLobby(h);
+            var bob = Entry(h, Bob).Id;
+            Assert.True((await h.Pools.SetCommissioner(poolId, bob, h.A(Admin), true)).Ok);
+            Assert.True((await h.Pools.AddCoManager(poolId, bob, Dan, h.A(Bob))).Ok);              // Bob (commish) can add
+
+            Assert.True(State(h, poolId, Bob).ViewerIsCommissioner);
+            Assert.False(State(h, poolId, Dan).ViewerIsCommissioner);
+            Assert.Equal(403, (await h.Draft.UpdateSettings(poolId, h.A(Dan), new PoolSettingsRequest { Name = "hijack" })).Status);
+            Assert.Equal(403, (await h.Pools.AddCoManager(poolId, Entry(h, Cat).Id, Admin, h.A(Dan))).Status);
+            Assert.Equal(403, (await h.Pools.RemoveCoManager(poolId, bob, Dan, h.A(Dan))).Status);
+            Assert.Equal(403, (await h.Draft.SetOrder(poolId, h.A(Dan), new SetOrderRequest { Random = true })).Status);
+            var home = (PoolHomeDto)(await h.Pools.Home(poolId, h.A(Dan))).Data!;
+            Assert.False(home.IsCommissioner);
+            Assert.Null(home.JoinCode);
+            Assert.NotNull(((PoolHomeDto)(await h.Pools.Home(poolId, h.A(Bob))).Data!).JoinCode);
+        }
+
+        [Fact]
+        public async Task CoManager_cannot_be_made_primary_of_another_entry_and_groupme_names_both()
+        {
+            var h = Build(nameof(CoManager_cannot_be_made_primary_of_another_entry_and_groupme_names_both));
+            var poolId = await CreateStartedPool(h);
+            var bob = Entry(h, Bob).Id;
+            Assert.True((await h.Pools.AddCoManager(poolId, bob, Dan, h.A(Admin))).Ok);
+            Assert.Equal(409, (await h.Draft.ReplaceMember(poolId, Entry(h, Cat).Id, h.A(Admin), new ReplaceMemberRequest { NewOwnerId = Dan })).Status);
+
+            Assert.True((await h.Draft.UpdateSettings(poolId, h.A(Admin), new PoolSettingsRequest { GroupMeBotId = "bot" })).Ok);
+            h.Notifier.Invocations.Clear();
+            await Pick(h, poolId, Admin, 1, 101);
+            h.Notifier.Verify(n => n.GroupMe("bot", It.Is<string>(msg => msg.Contains("bob & dan is on the clock"))), Times.Once);
+            await Pick(h, poolId, Dan, 2, 102);
+            h.Notifier.Verify(n => n.GroupMe("bot", It.Is<string>(msg => msg.StartsWith("bob & dan took"))), Times.Once);
+        }
+
+        [Fact]
+        public async Task CoManager_added_mid_draft_and_entry_autopicks_normally()
+        {
+            var h = Build(nameof(CoManager_added_mid_draft_and_entry_autopicks_normally));
+            var poolId = await CreateStartedPool(h);
+            await Pick(h, poolId, Admin, 1, 101);
+            Assert.True((await h.Pools.AddCoManager(poolId, Entry(h, Bob).Id, Dan, h.A(Admin))).Ok);
+            Assert.True((await h.Draft.SetQueue(poolId, h.A(Dan), new List<int> { 105 })).Ok);
+            h.Now = h.Now.AddHours(13);
+            Assert.True(await h.Draft.AutopickIfExpired(poolId, h.Now));
+            Assert.Equal(105, PickAt(h, 2).CompetitorId);
+            Assert.Equal(Entry(h, Bob).Id, PickAt(h, 2).PoolUserId);
+        }
     }
 }

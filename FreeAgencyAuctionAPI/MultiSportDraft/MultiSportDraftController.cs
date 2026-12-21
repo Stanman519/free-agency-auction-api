@@ -82,6 +82,10 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         public Task<IActionResult> Replace(int poolId, int poolUserId, [FromBody] ReplaceMemberRequest req) => Run(a => _draft.ReplaceMember(poolId, poolUserId, a, req));
         [HttpPut("pools/{poolId:int}/members/{poolUserId:int}/commissioner/{value:bool}")]
         public Task<IActionResult> Commish(int poolId, int poolUserId, bool value) => Run(a => _pools.SetCommissioner(poolId, poolUserId, a, value));
+        [HttpPut("pools/{poolId:int}/members/{poolUserId:int}/comanagers/{ownerId:int}")]
+        public Task<IActionResult> AddCoManager(int poolId, int poolUserId, int ownerId) => Run(a => _pools.AddCoManager(poolId, poolUserId, ownerId, a));
+        [HttpDelete("pools/{poolId:int}/members/{poolUserId:int}/comanagers/{ownerId:int}")]
+        public Task<IActionResult> RemoveCoManager(int poolId, int poolUserId, int ownerId) => Run(a => _pools.RemoveCoManager(poolId, poolUserId, ownerId, a));
         [HttpDelete("pools/{poolId:int}/members/{poolUserId:int}")]
         public Task<IActionResult> Remove(int poolId, int poolUserId) => Run(a => _pools.RemoveMember(poolId, poolUserId, a));
         [HttpGet("owners")] public Task<IActionResult> Owners([FromQuery] string q) => Run(async a =>
@@ -126,6 +130,6 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         public Task<IActionResult> Recompute(int seasonId) => Run(a => _results.Recompute(seasonId, a), adminOnly: true);
 
         private async Task<bool> IsMemberOrAdmin(int poolId, MsdActor a) =>
-            a.IsAdmin || await _db.PoolUsers.AnyAsync(pu => pu.PoolId == poolId && pu.OwnerId == a.OwnerId);
+            a.IsAdmin || await _db.PoolUsers.Where(pu => pu.PoolId == poolId).AnyAsync(PoolUser.ManagedBy(a.OwnerId));
     }
 }

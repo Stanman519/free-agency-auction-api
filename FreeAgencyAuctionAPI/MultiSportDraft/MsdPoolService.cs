@@ -22,6 +22,8 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         Task<MsdResult> GolfLeaderboard(int poolId);
         Task<MsdResult> SetCommissioner(int poolId, int poolUserId, MsdActor actor, bool value);
         Task<MsdResult> RemoveMember(int poolId, int poolUserId, MsdActor actor);
+        Task<MsdResult> AddCoManager(int poolId, int poolUserId, int ownerId, MsdActor actor);
+        Task<MsdResult> RemoveCoManager(int poolId, int poolUserId, int ownerId, MsdActor actor);
         Task<MsdResult> SearchOwners(string q);
     }
 
@@ -102,7 +104,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             // Same row lock as Start/SetOrder: a join can't land between "order set" and "draft started".
             await using var tx = await LockAsync(poolId.Value);
             var contest = await _db.DraftContests.AsNoTracking().FirstAsync(c => c.PoolId == poolId);
-            if (await _db.PoolUsers.AnyAsync(pu => pu.PoolId == contest.PoolId && pu.OwnerId == actor.OwnerId))
+            if (await _db.PoolUsers.Where(pu => pu.PoolId == contest.PoolId).AnyAsync(PoolUser.ManagedBy(actor.OwnerId)))
                 return MsdResult.Success(new { poolId = contest.PoolId, alreadyMember = true });
             if (contest.Status != MsdConstants.Status.Setup) return MsdResult.Conflict("This pool's draft has already started.");
 
@@ -157,7 +159,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             var mine = await (from pu in _db.PoolUsers
                               join p in _db.Pools on pu.PoolId equals p.Id
                               join c in _db.DraftContests on p.Id equals c.PoolId
-                              where pu.OwnerId == actor.OwnerId && p.Type == MsdConstants.PoolType
+                              where (pu.OwnerId == actor.OwnerId || pu.CoManagerIds.Contains(actor.OwnerId)) && p.Type == MsdConstants.PoolType
                               select new { pu, p, c }).ToListAsync();
             var result = new List<PoolSummaryDto>();
             foreach (var x in mine.OrderByDescending(x => x.p.Year).ThenBy(x => x.p.Name))
@@ -177,10 +179,10 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                     Status = x.c.Status,
                     MemberCount = members.Count,
                     MyPoolUserId = x.pu.Id,
-                    IsCommissioner = x.pu.IsCommissioner,
+                    IsCommissioner = x.pu.IsCommissionerFor(actor.OwnerId),
                     MyTurn = myTurn,
                     ClockExpiresAt = MsdDraftService.AsUtc(x.c.ClockExpiresAt),
-                    JoinCode = x.pu.IsCommissioner || actor.IsAdmin ? x.c.JoinCode : null
+                    JoinCode = x.pu.IsCommissionerFor(actor.OwnerId) || actor.IsAdmin ? x.c.JoinCode : null
                 });
             }
             return MsdResult.Success(result);
@@ -211,12 +213,14 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             if (contest == null) return MsdResult.NotFound();
             var pool = await _db.Pools.FirstAsync(p => p.Id == poolId);
             var members = await _db.PoolUsers.Where(pu => pu.PoolId == poolId).ToListAsync();
-            var me = viewer == null ? null : members.FirstOrDefault(m => m.OwnerId == viewer.OwnerId);
+            var me = viewer == null ? null : members.FirstOrDefault(m => m.IsManagedBy(viewer.OwnerId));
             if (me == null && viewer?.IsAdmin != true) return MsdResult.Forbidden("You're not in this pool.");
+            var meCommish = me != null && me.IsCommissionerFor(viewer!.OwnerId);
 
-            var ownerIds = members.Select(m => m.OwnerId).ToList();
+            var ownerIds = members.SelectMany(m => m.ManagerIds).Distinct().ToList();
             var owners = await _db.Owners.Where(o => ownerIds.Contains(o.Ownerid))
                 .Select(o => new { o.Ownerid, o.Displayname, o.Ownername, o.Avatar }).ToDictionaryAsync(o => o.Ownerid);
+            var ownerNames = owners.ToDictionary(kv => kv.Key, kv => kv.Value.Displayname ?? kv.Value.Ownername ?? $"Owner {kv.Key}");
             var seasonsMap = await _db.DraftContestSeasons.Where(s => s.PoolId == poolId).ToListAsync();
             var seasonIds = seasonsMap.Select(s => s.SeasonId).ToList();
             var seasons = await _db.SportSeasons.Include(s => s.SportLeague).Where(s => seasonIds.Contains(s.Id)).ToListAsync();
@@ -259,9 +263,9 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                 Year = pool.Year,
                 Status = contest.Status,
                 Rounds = contest.Rounds,
-                JoinCode = (me?.IsCommissioner ?? false) || viewer?.IsAdmin == true ? contest.JoinCode : null,
+                JoinCode = meCommish || viewer?.IsAdmin == true ? contest.JoinCode : null,
                 MyPoolUserId = me?.Id,
-                IsCommissioner = me?.IsCommissioner ?? false,
+                IsCommissioner = meCommish,
                 IsAdmin = viewer?.IsAdmin ?? false,
                 UndraftedPenalty = contest.UndraftedPenalty,
                 PointsTable = table.OrderBy(kv => kv.Key).Select(kv => new PlacementPointDto { Place = kv.Key, Points = kv.Value }).ToList(),
@@ -295,7 +299,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                     {
                         PoolUserId = r.PoolUserId,
                         OwnerId = m.OwnerId,
-                        DisplayName = o?.Displayname ?? o?.Ownername ?? $"Owner {m.OwnerId}",
+                        DisplayName = m.TeamName(ownerNames),
                         Avatar = o?.Avatar,
                         Rank = r.Rank,
                         Points = Math.Round(r.Points, 2),
@@ -411,6 +415,58 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             {
                 PoolId = poolId, ActorOwnerId = actor.OwnerId, Action = "pool.set-commissioner",
                 Payload = JsonSerializer.Serialize(new { poolUserId, value }), CreatedAt = DateTime.UtcNow
+            });
+            await _db.SaveChangesAsync();
+            await _notifier.DraftChanged(poolId);
+            return MsdResult.Success();
+        }
+
+        public const int MaxCoManagers = 3;
+
+        /// <summary>
+        /// Co-owned team: another owner runs this entry too (pick, queue, autodraft). Any draft status.
+        /// The owner can't already be in the pool (own entry or co-managing another); remove their entry first (setup only).
+        /// Same row lock as Join so a join and an add can't both land.
+        /// </summary>
+        public async Task<MsdResult> AddCoManager(int poolId, int poolUserId, int ownerId, MsdActor actor)
+        {
+            if (!await CanCommish(poolId, actor)) return MsdResult.Forbidden();
+            if (!await _db.DraftContests.AnyAsync(c => c.PoolId == poolId)) return MsdResult.NotFound();
+            await using var tx = await LockAsync(poolId);
+            var members = await _db.PoolUsers.Where(x => x.PoolId == poolId).ToListAsync();
+            var pu = members.FirstOrDefault(x => x.Id == poolUserId);
+            if (pu == null) return MsdResult.NotFound("Member not found.");
+            if (!await _db.Owners.AnyAsync(o => o.Ownerid == ownerId)) return MsdResult.BadRequest("That user doesn't exist.");
+            if (pu.IsManagedBy(ownerId)) return MsdResult.Success(); // already on this entry
+            var other = members.FirstOrDefault(x => x.IsManagedBy(ownerId));
+            if (other != null)
+                return MsdResult.Conflict(other.OwnerId == ownerId
+                    ? "That user has their own entry in this pool. Remove it first (before the draft starts), then add them here."
+                    : "That user already co-manages another entry in this pool.");
+            if (pu.CoManagerIds.Count >= MaxCoManagers) return MsdResult.BadRequest($"An entry can have at most {MaxCoManagers} co-managers.");
+            pu.CoManagerIds = pu.CoManagerIds.Append(ownerId).ToList(); // new list so EF sees the change
+            _db.GameAuditLogs.Add(new GameAuditLog
+            {
+                PoolId = poolId, ActorOwnerId = actor.OwnerId, Action = "pool.add-comanager",
+                Payload = JsonSerializer.Serialize(new { poolUserId, ownerId }), CreatedAt = DateTime.UtcNow
+            });
+            await _db.SaveChangesAsync();
+            if (tx != null) await tx.CommitAsync();
+            await _notifier.DraftChanged(poolId);
+            return MsdResult.Success();
+        }
+
+        public async Task<MsdResult> RemoveCoManager(int poolId, int poolUserId, int ownerId, MsdActor actor)
+        {
+            if (!await CanCommish(poolId, actor)) return MsdResult.Forbidden();
+            var pu = await _db.PoolUsers.FirstOrDefaultAsync(x => x.Id == poolUserId && x.PoolId == poolId);
+            if (pu == null) return MsdResult.NotFound("Member not found.");
+            if (!pu.CoManagerIds.Contains(ownerId)) return MsdResult.Success();
+            pu.CoManagerIds = pu.CoManagerIds.Where(id => id != ownerId).ToList();
+            _db.GameAuditLogs.Add(new GameAuditLog
+            {
+                PoolId = poolId, ActorOwnerId = actor.OwnerId, Action = "pool.remove-comanager",
+                Payload = JsonSerializer.Serialize(new { poolUserId, ownerId }), CreatedAt = DateTime.UtcNow
             });
             await _db.SaveChangesAsync();
             await _notifier.DraftChanged(poolId);

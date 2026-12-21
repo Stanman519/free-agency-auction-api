@@ -367,9 +367,18 @@ namespace FreeAgencyAuctionAPI.Repos
                 .Where(pu => pu.OwnerId == dropOwnerId && keepPoolIds.Contains(pu.PoolId))
                 .Where(pu => _db.DraftContests.Any(c => c.PoolId == pu.PoolId))
                 .Select(pu => pu.PoolId).ToListAsync();
+            // co-managed draft entries count as membership too
+            var keepCoPools = await _db.PoolUsers.Where(pu => pu.CoManagerIds.Contains(keepOwnerId)).Select(pu => pu.PoolId).ToListAsync();
+            var dropAllPools = await _db.PoolUsers.Where(pu => pu.OwnerId == dropOwnerId || pu.CoManagerIds.Contains(dropOwnerId))
+                .Where(pu => _db.DraftContests.Any(c => c.PoolId == pu.PoolId)).Select(pu => pu.PoolId).ToListAsync();
+            sharedDraftPools = sharedDraftPools.Union(dropAllPools.Intersect(keepPoolIds.Concat(keepCoPools))).Distinct().ToList();
             if (sharedDraftPools.Count > 0)
                 throw new ArgumentException(
                     $"both owners are members of draft pool(s) {string.Join(",", sharedDraftPools)}; remove or replace one first");
+
+            // drop co-manages a draft entry -> keeper takes that spot
+            foreach (var pu in await _db.PoolUsers.Where(pu => pu.CoManagerIds.Contains(dropOwnerId)).ToListAsync())
+                pu.CoManagerIds = pu.CoManagerIds.Select(id => id == dropOwnerId ? keepOwnerId : id).Distinct().ToList();
 
             // identities (+ drop's legacy authid if it never made it into the table)
             var knownSubs = keep.Identities.Select(i => i.AuthId).Concat(drop.Identities.Select(i => i.AuthId)).ToHashSet();

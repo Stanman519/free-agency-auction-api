@@ -162,6 +162,37 @@ namespace FreeAgencyAuctionAPI.Tests.Repos
         }
 
         [Fact]
+        public async Task Merge_KeeperCoManagesSameDraftPool_Throws()
+        {
+            using var db = NewDb(nameof(Merge_KeeperCoManagesSameDraftPool_Throws));
+            var keep = await SeedOwner(db, GoogleSub);
+            var drop = await SeedOwner(db, PasswordSub, franchiseId: 2);
+            db.Pools.Add(new Pool { Id = 7, Type = "all-sport-draft", Name = "d", Year = 2027 });
+            db.DraftContests.Add(new global::FreeAgencyAuctionAPI.MultiSportDraft.DraftContest { PoolId = 7, JoinCode = "x" });
+            db.PoolUsers.Add(new PoolUser { Id = 200, PoolId = 7, OwnerId = drop.Ownerid });
+            db.PoolUsers.Add(new PoolUser { Id = 300, PoolId = 7, OwnerId = 999, CoManagerIds = new() { keep.Ownerid } });
+            await db.SaveChangesAsync();
+
+            var ex = await Assert.ThrowsAsync<System.ArgumentException>(() => BuildRepo(db).MergeOwners(keep.Ownerid, drop.Ownerid));
+            Assert.Contains("7", ex.Message);
+        }
+
+        [Fact]
+        public async Task Merge_DropCoManagesEntry_KeeperTakesTheSpot()
+        {
+            using var db = NewDb(nameof(Merge_DropCoManagesEntry_KeeperTakesTheSpot));
+            var keep = await SeedOwner(db, GoogleSub);
+            var drop = await SeedOwner(db, PasswordSub, franchiseId: 2);
+            db.Pools.Add(new Pool { Id = 7, Type = "all-sport-draft", Name = "d", Year = 2027 });
+            db.DraftContests.Add(new global::FreeAgencyAuctionAPI.MultiSportDraft.DraftContest { PoolId = 7, JoinCode = "x" });
+            db.PoolUsers.Add(new PoolUser { Id = 300, PoolId = 7, OwnerId = 999, CoManagerIds = new() { 555, drop.Ownerid } });
+            await db.SaveChangesAsync();
+
+            await BuildRepo(db).MergeOwners(keep.Ownerid, drop.Ownerid);
+            Assert.Equal(new List<int> { 555, keep.Ownerid }, (await db.PoolUsers.SingleAsync()).CoManagerIds);
+        }
+
+        [Fact]
         public async Task Merge_RepointsDraftProxyPicksAndAuditActor_MovesDraftSeat()
         {
             using var db = NewDb(nameof(Merge_RepointsDraftProxyPicksAndAuditActor_MovesDraftSeat));

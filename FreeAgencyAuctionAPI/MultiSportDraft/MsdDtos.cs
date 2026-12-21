@@ -60,9 +60,17 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         public int? Slot { get; set; }
         public bool IsCommissioner { get; set; }
         public bool AutoDraft { get; set; }
+        /// <summary>Co-owners who also run this entry. DisplayName already reads "Alice &amp; Bob".</summary>
+        public List<CoManagerDto> CoManagers { get; set; } = new();
         public int PicksMade { get; set; }
         /// <summary>sportLeagueId → picks still owed.</summary>
         public Dictionary<int, int> Unfilled { get; set; } = new();
+    }
+
+    public class CoManagerDto
+    {
+        public int OwnerId { get; set; }
+        public string DisplayName { get; set; } = "";
     }
 
     public class DraftLeagueDto

@@ -209,15 +209,16 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         private async Task<DraftStateDto> BuildState(Loaded l, MsdActor? viewer)
         {
             var c = l.Contest;
-            var ownerIds = l.Members.Select(m => m.OwnerId).ToList();
+            var ownerIds = l.Members.SelectMany(m => m.ManagerIds).Distinct().ToList();
             var owners = await _db.Owners.Where(o => ownerIds.Contains(o.Ownerid))
                 .Select(o => new { o.Ownerid, o.Displayname, o.Ownername, o.Avatar }).ToListAsync();
             var ownerById = owners.ToDictionary(o => o.Ownerid);
+            var nameById = owners.ToDictionary(o => o.Ownerid, o => o.Displayname ?? o.Ownername ?? $"Owner {o.Ownerid}");
             var seasonIds = l.Seasons.Select(s => s.SeasonId).ToList();
             var seasons = await _db.SportSeasons.Where(s => seasonIds.Contains(s.Id)).ToDictionaryAsync(s => s.Id);
             var fieldById = l.Field.GroupBy(f => f.CompetitorId).ToDictionary(g => g.Key, g => g.First());
             var onClock = c.Status is MsdConstants.Status.Drafting or MsdConstants.Status.Paused ? l.OnTheClock() : null;
-            var me = viewer == null ? null : l.Members.FirstOrDefault(m => m.OwnerId == viewer.OwnerId);
+            var me = viewer == null ? null : l.Members.FirstOrDefault(m => m.IsManagedBy(viewer.OwnerId));
             var total = SnakeOrder.TotalPicks(Math.Max(l.Members.Count, 1), c.Rounds);
 
             var state = new DraftStateDto
@@ -241,7 +242,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                 UndraftedPenalty = c.UndraftedPenalty,
                 ServerNow = _now(),
                 ViewerPoolUserId = me?.Id,
-                ViewerIsCommissioner = me?.IsCommissioner ?? false,
+                ViewerIsCommissioner = me != null && me.IsCommissionerFor(viewer!.OwnerId),
                 ViewerIsAdmin = viewer?.IsAdmin ?? false,
                 MyQueue = me == null ? new() : me.DraftQueue.Where(id => !l.Snapshot.IsTaken(id)).ToList(),
                 MyAutoDraft = me?.AutoDraft ?? false,
@@ -249,8 +250,9 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                 {
                     PoolUserId = m.Id,
                     OwnerId = m.OwnerId,
-                    DisplayName = ownerById.TryGetValue(m.OwnerId, out var o) ? (o.Displayname ?? o.Ownername ?? $"Owner {m.OwnerId}") : $"Owner {m.OwnerId}",
+                    DisplayName = m.TeamName(nameById),
                     Avatar = ownerById.TryGetValue(m.OwnerId, out var o2) ? o2.Avatar : null,
+                    CoManagers = m.CoManagerIds.Select(id => new CoManagerDto { OwnerId = id, DisplayName = nameById.GetValueOrDefault(id, $"Owner {id}") }).ToList(),
                     Slot = m.DraftSlot,
                     IsCommissioner = m.IsCommissioner,
                     AutoDraft = m.AutoDraft,
@@ -314,7 +316,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             var onClock = l.OnTheClock();
             if (onClock == null) return MsdResult.Conflict("Draft order is not set.");
 
-            var isSelf = onClock.OwnerId == actor.OwnerId;
+            var isSelf = onClock.IsManagedBy(actor.OwnerId);
             if (!isSelf && !CanCommish(l, actor)) return MsdResult.Forbidden("It's not your pick.");
 
             var result = await Commit(l, onClock, req.CompetitorId, isAutopick: false, madeBy: isSelf ? null : actor.OwnerId, actor);
@@ -371,8 +373,10 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                 MadeByOwnerId = madeBy,
                 PickedAt = now
             });
-            if (madeBy != null || isAutopick)
-                Audit(c.PoolId, actor, isAutopick ? "draft.autopick" : "draft.pick-for-member",
+            // co-owned entry: record which co-manager made the pick (the pick itself is the entry's own)
+            var byCoManager = !isAutopick && madeBy == null && picker.CoManagerIds.Contains(actor.OwnerId);
+            if (madeBy != null || isAutopick || byCoManager)
+                Audit(c.PoolId, actor, isAutopick ? "draft.autopick" : byCoManager ? "draft.pick-by-comanager" : "draft.pick-for-member",
                     new { overallPick = c.CurrentPick, pooluserid = picker.Id, competitorId, source });
 
             var total = SnakeOrder.TotalPicks(l.Members.Count, c.Rounds);
@@ -401,14 +405,14 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             {
                 var fresh = await Load(l.Contest.PoolId);
                 if (fresh == null) return;
-                var names = await OwnerNames(fresh.Members.Select(m => m.OwnerId));
+                var names = await OwnerNames(fresh.Members.SelectMany(m => m.ManagerIds));
                 var entry = l.Field.First(f => f.CompetitorId == competitorId);
                 var league = l.Leagues.First(x => x.Id == entry.SportLeagueId);
-                var msg = $"{names.GetValueOrDefault(picker.OwnerId, "Someone")} {(isAutopick ? "was autopicked" : "took")} {entry.Name} ({league.Code}).";
+                var msg = $"{picker.TeamName(names)} {(isAutopick ? "was autopicked" : "took")} {entry.Name} ({league.Code}).";
                 var next = fresh.OnTheClock();
                 if (fresh.Contest.Status == MsdConstants.Status.Drafted) msg += " The draft is complete!";
                 else if (next != null && fresh.Contest.ClockExpiresAt != null)
-                    msg += $" {names.GetValueOrDefault(next.OwnerId, "Next")} is on the clock until {FormatLocal(fresh.Contest, fresh.Contest.ClockExpiresAt.Value)}.";
+                    msg += $" {next.TeamName(names)} is on the clock until {FormatLocal(fresh.Contest, fresh.Contest.ClockExpiresAt.Value)}.";
                 await _notifier.GroupMe(l.Contest.GroupMeBotId, msg);
             }
             catch (Exception e) { _logger.LogWarning(e, "Pick GroupMe message failed"); }
@@ -491,11 +495,11 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             if (tx != null) await tx.CommitAsync();
             FlushWake();
             await _notifier.DraftChanged(poolId);
-            var names = await OwnerNames(l.Members.Select(m => m.OwnerId));
+            var names = await OwnerNames(l.Members.SelectMany(m => m.ManagerIds));
             var first = l.OnTheClock();
             if (first != null)
                 await _notifier.GroupMe(c.GroupMeBotId,
-                    $"The {l.Pool.Name} draft is live! {names.GetValueOrDefault(first.OwnerId, "Pick 1")} is on the clock until {FormatLocal(c, c.ClockExpiresAt!.Value)}.");
+                    $"The {l.Pool.Name} draft is live! {first.TeamName(names)} is on the clock until {FormatLocal(c, c.ClockExpiresAt!.Value)}.");
             return MsdResult.Success();
         }
 
@@ -582,7 +586,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             var c = await _db.DraftContests.AsNoTracking().FirstOrDefaultAsync(x => x.PoolId == poolId);
             if (c == null) return MsdResult.NotFound();
             if (c.Status is MsdConstants.Status.Drafted or MsdConstants.Status.Final) return MsdResult.Conflict("The draft is over.");
-            var me = await _db.PoolUsers.FirstOrDefaultAsync(pu => pu.PoolId == poolId && pu.OwnerId == actor.OwnerId);
+            var me = await _db.PoolUsers.Where(pu => pu.PoolId == poolId).FirstOrDefaultAsync(PoolUser.ManagedBy(actor.OwnerId));
             if (me == null) return MsdResult.Forbidden("Join this pool first.");
 
             var ids = (competitorIds ?? new()).Distinct().ToList();
@@ -605,7 +609,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             await using var tx = await LockAsync(poolId);
             var l = await Load(poolId);
             if (l == null) return MsdResult.NotFound();
-            var me = l.Members.FirstOrDefault(m => m.OwnerId == actor.OwnerId);
+            var me = l.Members.FirstOrDefault(m => m.IsManagedBy(actor.OwnerId));
             if (me == null) return MsdResult.Forbidden("Join this pool first.");
             if (l.Contest.Status is MsdConstants.Status.Drafted or MsdConstants.Status.Final) return MsdResult.Conflict("The draft is over.");
             if (me.AutoDraft == on) return MsdResult.Success(new { autoDraft = on });
@@ -629,7 +633,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             var member = l.Members.FirstOrDefault(m => m.Id == poolUserId);
             if (member == null) return MsdResult.NotFound("Member not found.");
             if (!await _db.Owners.AnyAsync(o => o.Ownerid == req.NewOwnerId)) return MsdResult.BadRequest("That user doesn't exist.");
-            if (l.Members.Any(m => m.OwnerId == req.NewOwnerId)) return MsdResult.Conflict("That user is already in this pool.");
+            if (l.Members.Any(m => m.IsManagedBy(req.NewOwnerId))) return MsdResult.Conflict("That user is already in this pool.");
             var oldOwner = member.OwnerId;
             member.OwnerId = req.NewOwnerId;
             Audit(poolId, actor, "draft.replace-member", new { poolUserId, oldOwner, newOwner = req.NewOwnerId });

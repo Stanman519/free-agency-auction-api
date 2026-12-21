@@ -119,6 +119,40 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
         }
 
         [PostgresFact]
+        public async Task CoManager_int_array_queries_translate_and_round_trip()
+        {
+            var (poolId, owners) = await Setup();
+            int dan;
+            await using (var odb = Ctx())
+            {
+                var o = new global::FreeAgencyAuctionAPI.Models.OwnerEntity { Displayname = "msdtest-d", Ownername = "msdtest-d", authid = "auth0|msdtest-d", Avatar = "", PasswordHash = "", StreamToken = "" };
+                odb.Owners.Add(o);
+                await odb.SaveChangesAsync();
+                dan = o.Ownerid;
+            }
+            var (draft, pools, _, db) = Services();
+            await using var _d = db;
+            var bobEntry = db.PoolUsers.Single(p => p.PoolId == poolId && p.OwnerId == owners[1]).Id;
+            var add = await pools.AddCoManager(poolId, bobEntry, dan, new MsdActor(owners[0], true));
+            Assert.True(add.Ok, add.Error);
+
+            await using (var fresh = Ctx())
+            {
+                Assert.Equal(new System.Collections.Generic.List<int> { dan }, fresh.PoolUsers.Single(p => p.Id == bobEntry).CoManagerIds);
+                // the server-side filter used by the controller / queue / join
+                Assert.True(await fresh.PoolUsers.Where(p => p.PoolId == poolId).AnyAsync(PoolUser.ManagedBy(dan)));
+                Assert.False(await fresh.PoolUsers.Where(p => p.PoolId == poolId).AnyAsync(PoolUser.ManagedBy(-1)));
+            }
+            var d = new MsdActor(dan, false);
+            var mine = (System.Collections.Generic.List<PoolSummaryDto>)(await pools.MyPools(d)).Data!;
+            Assert.Equal(bobEntry, mine.Single(p => p.PoolId == poolId).MyPoolUserId);
+            var code = db.DraftContests.Single(c => c.PoolId == poolId).JoinCode;
+            Assert.True((await pools.Join(d, code)).Ok);
+            Assert.Equal(3, db.PoolUsers.Count(p => p.PoolId == poolId));
+            Assert.True((await draft.SetQueue(poolId, d, new System.Collections.Generic.List<int>())).Ok);
+        }
+
+        [PostgresFact]
         public async Task Concurrent_picks_for_the_same_slot_only_one_wins()
         {
             var (poolId, owners) = await Setup();

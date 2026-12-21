@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using FreeAgencyAuctionAPI.MultiSportDraft;
 using Microsoft.EntityFrameworkCore;
 
@@ -16,6 +17,22 @@ namespace FreeAgencyAuctionAPI
         public List<int> DraftQueue { get; set; } = new();
         /// <summary>Pick from the queue as soon as this member is on the clock.</summary>
         public bool AutoDraft { get; set; }
+        /// <summary>Other owners who run this entry too (co-owned team): same pick/queue/autodraft rights. Not commissioner rights.</summary>
+        public List<int> CoManagerIds { get; set; } = new();
+
+        /// <summary>Primary owner first, then co-managers.</summary>
+        public IEnumerable<int> ManagerIds => new[] { OwnerId }.Concat(CoManagerIds);
+        public bool IsManagedBy(int ownerId) => OwnerId == ownerId || CoManagerIds.Contains(ownerId);
+        /// <summary>Commissioner rights belong to the primary owner only.</summary>
+        public bool IsCommissionerFor(int ownerId) => IsCommissioner && OwnerId == ownerId;
+
+        /// <summary>EF-translatable form of <see cref="IsManagedBy"/>.</summary>
+        public static System.Linq.Expressions.Expression<Func<PoolUser, bool>> ManagedBy(int ownerId) =>
+            pu => pu.OwnerId == ownerId || pu.CoManagerIds.Contains(ownerId);
+
+        /// <summary>"Alice &amp; Bob" for a co-managed entry.</summary>
+        public string TeamName(IReadOnlyDictionary<int, string> names) =>
+            string.Join(" & ", ManagerIds.Select(id => names.TryGetValue(id, out var n) ? n : $"Owner {id}"));
     }
 
     public partial class AuctionContext
@@ -46,6 +63,7 @@ namespace FreeAgencyAuctionAPI
                 e.Property(x => x.ManualTiebreak).HasColumnName("manualtiebreak");
                 e.Property(x => x.DraftQueue).HasColumnName("draftqueue");
                 e.Property(x => x.AutoDraft).HasColumnName("autodraft");
+                e.Property(x => x.CoManagerIds).HasColumnName("comanagerids");
             });
 
             mb.Entity<SportLeague>(e =>
