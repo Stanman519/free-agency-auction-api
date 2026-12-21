@@ -187,6 +187,54 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
             Assert.Single(f.Db.GameAuditLogs.Where(a => a.Action == "odds.refresh"));
         }
 
+        [Theory]
+        [InlineData("Matthew Fitzpatrick", "m|fitzpatrick")]
+        [InlineData("Eugenio Lopez Chacarra", "e|chacarra")]
+        [InlineData("Davis Love III", "d|love")]
+        [InlineData("Scheffler", null)]
+        public void Person_key_is_initial_and_last_name(string name, string? key) => Assert.Equal(key, OddsText.PersonKey(name));
+
+        [Fact]
+        public async Task Golf_matches_name_variants_adds_missing_priced_golfers_skips_ambiguous()
+        {
+            var f = Build(nameof(Golf_matches_name_variants_adds_missing_priced_golfers_skips_ambiguous));
+            void Golfer(int id, string n, bool inField)
+            {
+                f.Db.Competitors.Add(new Competitor { Id = id, SportLeagueId = 3, Name = n });
+                if (inField) f.Db.SeasonCompetitors.Add(new SeasonCompetitor { SeasonId = 30, CompetitorId = id });
+            }
+            Golfer(303, "Matt Fitzpatrick", true);
+            Golfer(304, "Alex Fitzpatrick", true);
+            Golfer(305, "Andy Fitzpatrick", true);   // clashes with Alex on a|fitzpatrick
+            Golfer(306, "Tom Kim", true);
+            Golfer(307, "Tony Finau", false);        // in the catalog, not in this season's field
+            f.Db.SaveChanges();
+            f.Feed.Setup(x => x.OddsApiOutrights("golf_pga_championship_winner")).ReturnsAsync((OddsApiJson(("dk", new[]
+            {
+                ("Scottie Scheffler", 400), ("Matthew Fitzpatrick", 3500), ("Joohyung Kim", 6000),
+                ("Tony Finau", 5000), ("Tiger Woods", 25000), ("Alexander Fitzpatrick", 20000)
+            })), 495));
+
+            var res = await Run(f);
+            var golf = res.Leagues.Single(l => l.Code == "GOLF");
+            Assert.Equal(3500, f.Sc(303).TitleOdds);
+            Assert.Equal(6000, f.Sc(306).TitleOdds);
+            Assert.Null(f.Db.SeasonCompetitors.Single(s => s.CompetitorId == 304).TitleOdds); // ambiguous, not guessed
+            Assert.Equal(2, golf.Added);
+            Assert.Equal(new[] { "Alexander Fitzpatrick" }, golf.Unmatched);
+
+            // Finau: existing catalog row reused. Tiger: new competitor. Both priced, in the field.
+            Assert.Equal(5000, f.Sc(307).TitleOdds);
+            var tiger = f.Db.Competitors.Single(c => c.Name == "Tiger Woods");
+            Assert.Equal(3, tiger.SportLeagueId);
+            Assert.Equal(25000, f.Db.SeasonCompetitors.Single(s => s.SeasonId == 30 && s.CompetitorId == tiger.Id).TitleOdds);
+            Assert.Single(f.Db.Competitors.Where(c => c.Name == "Tony Finau"));
+            Assert.Equal(6, golf.FieldSize); // before adds: 2 base + 4 in-field
+
+            // Second refresh adds nothing new.
+            Assert.Equal(0, (await Run(f)).Leagues.Single(l => l.Code == "GOLF").Added);
+        }
+
         [Fact]
         public async Task Manual_odds_kept_unless_overwrite_and_stale_feed_odds_cleared()
         {

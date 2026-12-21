@@ -228,6 +228,7 @@ namespace FreeAgencyAuctionAPI
                 e.Property(x => x.JoinCode).HasColumnName("joincode");
                 e.Property(x => x.GroupMeBotId).HasColumnName("groupmebotid");
                 e.Property(x => x.PreviousPoolId).HasColumnName("previouspoolid");
+                e.Property(x => x.UndraftedPenalty).HasColumnName("undraftedpenalty");
                 e.HasOne(x => x.Pool).WithOne().HasForeignKey<DraftContest>(x => x.PoolId);
             });
 
@@ -463,6 +464,8 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         public string JoinCode { get; set; } = "";
         public string? GroupMeBotId { get; set; }
         public int? PreviousPoolId { get; set; }
+        /// <summary>Drafted teams finishing a full round behind an undrafted team score half.</summary>
+        public bool UndraftedPenalty { get; set; }
         public virtual Pool Pool { get; set; } = null!;
     }
 

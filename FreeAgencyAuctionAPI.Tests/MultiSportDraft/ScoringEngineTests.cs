@@ -214,5 +214,73 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
             Assert.Equal(2, manual[0].PoolUserId);
             Assert.Equal(new[] { 1, 2, 3 }, manual.Select(r => r.Rank).ToArray());
         }
+
+        // NFL-ish: undrafted 20 lost in semis (3-4). Drafted 21 lost the other semi (3-4), 22 lost divisional (5-8),
+        // 23 won it all, 24 lost wild card (9-14, 0 pts).
+        private static readonly Dictionary<(int, int), Placement> Nfl =
+            P((1, 23, 1, 1), (1, 20, 3, 4), (1, 21, 3, 4), (1, 22, 5, 8), (1, 24, 9, 14));
+        private static readonly StandingPick[] NflPicks =
+            { new(1, 1, 1, 21), new(1, 2, 1, 22), new(2, 1, 1, 23), new(2, 2, 1, 24) };
+        private static readonly StandingMember[] Two = { new(1, null), new(2, null) };
+
+        [Fact]
+        public void Penalty_off_scores_actual_places()
+        {
+            var rows = ContestStandingsCalculator.Compute(Two, NflPicks, Nfl, Tables.Standard, 2);
+            var m1 = rows.Single(r => r.PoolUserId == 1);
+            Assert.Equal(30m + 20m, m1.Points);
+            Assert.All(m1.Picks, p => Assert.Null(p.BehindUndraftedId));
+        }
+
+        [Fact]
+        public void Penalty_halves_teams_a_full_round_behind_undrafted_same_round_untouched()
+        {
+            var rows = ContestStandingsCalculator.Compute(Two, NflPicks, Nfl, Tables.Standard, 2, undraftedPenalty: true);
+            var m1 = rows.Single(r => r.PoolUserId == 1);
+            var semi = m1.Picks.Single(p => p.Pick.CompetitorId == 21);
+            var div = m1.Picks.Single(p => p.Pick.CompetitorId == 22);
+            Assert.Equal(30m, semi.Points);          // lost same round as the undrafted team
+            Assert.Null(semi.BehindUndraftedId);
+            Assert.Equal(10m, div.Points);           // 20 → half
+            Assert.Equal(20, div.BehindUndraftedId);
+            Assert.Equal(40m, m1.Points);
+
+            var m2 = rows.Single(r => r.PoolUserId == 2);
+            Assert.Equal(80m, m2.Points);            // champion is above everyone
+            Assert.Null(m2.Picks.Single(p => p.Pick.CompetitorId == 24).BehindUndraftedId); // 0 pts, nothing to cut
+        }
+
+        [Fact]
+        public void Penalty_is_flat_half_not_stacked_and_blames_closest_undrafted()
+        {
+            // Undrafted champion (30) and undrafted runner-up (31) both ahead of drafted semifinalist 32.
+            var pl = P((1, 30, 1, 1), (1, 31, 2, 2), (1, 32, 3, 4));
+            var rows = ContestStandingsCalculator.Compute(new[] { new StandingMember(1, null) },
+                new[] { new StandingPick(1, 1, 1, 32) }, pl, Tables.Standard, 1, undraftedPenalty: true);
+            var p = rows[0].Picks.Single();
+            Assert.Equal(15m, p.Points);
+            Assert.Equal(31, p.BehindUndraftedId);
+        }
+
+        [Fact]
+        public void Penalty_only_counts_undrafted_in_the_same_season()
+        {
+            // Undrafted champion in season 2 doesn't touch season 1.
+            var pl = P((2, 40, 1, 1), (1, 41, 2, 2), (2, 42, 2, 2));
+            var rows = ContestStandingsCalculator.Compute(new[] { new StandingMember(1, null) },
+                new[] { new StandingPick(1, 1, 1, 41), new StandingPick(1, 2, 2, 42) }, pl, Tables.Standard, 2, undraftedPenalty: true);
+            Assert.Equal(50m, rows[0].Picks.Single(x => x.Pick.CompetitorId == 41).Points);
+            Assert.Equal(25m, rows[0].Picks.Single(x => x.Pick.CompetitorId == 42).Points);
+        }
+
+        [Fact]
+        public void Penalty_ignores_teams_drafted_by_anyone_in_the_pool()
+        {
+            // 50 is drafted by member 2, so member 1's runner-up behind it keeps full points.
+            var pl = P((1, 50, 1, 1), (1, 51, 2, 2));
+            var rows = ContestStandingsCalculator.Compute(Two,
+                new[] { new StandingPick(1, 1, 1, 51), new StandingPick(2, 1, 1, 50) }, pl, Tables.Standard, 1, undraftedPenalty: true);
+            Assert.Equal(50m, rows.Single(r => r.PoolUserId == 1).Points);
+        }
     }
 }

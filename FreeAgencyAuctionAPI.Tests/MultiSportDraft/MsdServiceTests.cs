@@ -385,6 +385,18 @@ namespace FreeAgencyAuctionAPI.Tests.MultiSportDraft
             Assert.Equal(30m, Pts(golfPicks[0].PoolUserId));
             Assert.Equal(0m, Pts(golfPicks[2].PoolUserId));
             Assert.Equal(80m, home.Standings.Sum(s => s.Points));
+            Assert.False(home.UndraftedPenalty);
+
+            // Undrafted penalty on: U (1st) is ahead of both → G2 25, G1 15, named on the pick.
+            Assert.Equal(403, (await h.Draft.UpdateSettings(poolId, h.A(Dan), new PoolSettingsRequest { UndraftedPenalty = true })).Status);
+            Assert.True((await h.Draft.UpdateSettings(poolId, h.A(Admin), new PoolSettingsRequest { UndraftedPenalty = true })).Ok);
+            home = (PoolHomeDto)(await h.Pools.Home(poolId, h.A(Admin))).Data!;
+            Assert.True(home.UndraftedPenalty);
+            Assert.Equal(25m, Pts(golfPicks[1].PoolUserId));
+            Assert.Equal(15m, Pts(golfPicks[0].PoolUserId));
+            var g2Pick = home.Standings.SelectMany(s => s.Picks).Single(p => p.CompetitorId == g2);
+            Assert.Equal(h.Db.Competitors.Single(c => c.Id == u).Name, g2Pick.BehindUndrafted);
+            Assert.Null(home.Standings.SelectMany(s => s.Picks).Single(p => p.CompetitorId == g3).BehindUndrafted);
         }
 
         [Fact]

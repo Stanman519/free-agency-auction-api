@@ -151,16 +151,21 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft.Engine
     public sealed record StandingMember(int PoolUserId, int? ManualTiebreak);
     public sealed record StandingPick(int PoolUserId, int Round, int SeasonId, int CompetitorId);
 
-    public sealed record ScoredPick(StandingPick Pick, Placement? Placement, decimal Points);
+    /// <param name="BehindUndraftedId">Undrafted competitor that finished a full round ahead and cut this pick's points (undrafted-penalty pools).</param>
+    public sealed record ScoredPick(StandingPick Pick, Placement? Placement, decimal Points, int? BehindUndraftedId = null);
 
     public sealed record StandingRow(int PoolUserId, decimal Points, int Rank, IReadOnlyList<int> PlaceCounts,
         IReadOnlyList<decimal> PointsByRound, IReadOnlyList<ScoredPick> Picks);
 
     public static class ContestStandingsCalculator
     {
+        public const decimal UndraftedPenaltyFactor = 0.5m;
+
         /// <summary>
         /// Standings for one pool. Placements are global per season (keyed by season + competitor);
         /// undrafted placements simply don't match a pick, so their points are lost and nobody moves up.
+        /// undraftedPenalty: a drafted pick placed strictly below (PlaceFrom &gt; PlaceTo) any undrafted competitor in the
+        /// same season scores × <see cref="UndraftedPenaltyFactor"/>. Same tier (lost in the same round) is not penalized.
         /// Tiebreaks: (1) most 1st places, then 2nd… by PlaceFrom; (2) points by draft round 1..R;
         /// (3) optional custom comparer (owner TBD); (4) commissioner's manual order; else shared rank.
         /// </summary>
@@ -170,11 +175,23 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft.Engine
             IReadOnlyDictionary<(int SeasonId, int CompetitorId), Placement> placements,
             IReadOnlyDictionary<int, decimal> placementTable,
             int rounds,
-            IComparer<StandingRow>? tiebreak3 = null)
+            IComparer<StandingRow>? tiebreak3 = null,
+            bool undraftedPenalty = false)
         {
             var maxPlace = placementTable.Count == 0 ? 0 : placementTable.Keys.Max();
             var memberList = members.ToList();
-            var byMember = picks.GroupBy(p => p.PoolUserId).ToDictionary(g => g.Key, g => g.ToList());
+            var pickList = picks.ToList();
+            var byMember = pickList.GroupBy(p => p.PoolUserId).ToDictionary(g => g.Key, g => g.ToList());
+
+            // Per season: undrafted placements, worst first, so the first one ahead of a pick is the closest.
+            var undraftedBySeason = new Dictionary<int, List<Placement>>();
+            if (undraftedPenalty)
+            {
+                var drafted = pickList.Select(p => (p.SeasonId, p.CompetitorId)).ToHashSet();
+                undraftedBySeason = placements.Where(kv => !drafted.Contains(kv.Key))
+                    .GroupBy(kv => kv.Key.SeasonId)
+                    .ToDictionary(g => g.Key, g => g.Select(kv => kv.Value).OrderByDescending(x => x.PlaceTo).ToList());
+            }
 
             var rows = memberList.Select(m =>
             {
@@ -183,7 +200,13 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft.Engine
                     {
                         placements.TryGetValue((p.SeasonId, p.CompetitorId), out var pl);
                         var pts = pl == null ? 0m : PlacementPoints.For(placementTable, pl.PlaceFrom, pl.PlaceTo);
-                        return new ScoredPick(p, pl, pts);
+                        int? behind = null;
+                        if (pl != null && pts > 0 && undraftedBySeason.TryGetValue(p.SeasonId, out var und))
+                        {
+                            var ahead = und.FirstOrDefault(u => u.PlaceTo < pl.PlaceFrom);
+                            if (ahead != null) { behind = ahead.CompetitorId; pts *= UndraftedPenaltyFactor; }
+                        }
+                        return new ScoredPick(p, pl, pts, behind);
                     })
                     .OrderBy(s => s.Pick.Round)
                     .ToList();

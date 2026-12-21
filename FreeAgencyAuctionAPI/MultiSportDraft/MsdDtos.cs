@@ -35,6 +35,8 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         public string? QuietStart { get; set; }
         public string? QuietEnd { get; set; }
         public string TimeZone { get; set; } = "";
+        /// <summary>Drafted teams a full round behind an undrafted team score half.</summary>
+        public bool UndraftedPenalty { get; set; }
         public DateTime ServerNow { get; set; }
         public int? ViewerPoolUserId { get; set; }
         public bool ViewerIsCommissioner { get; set; }
@@ -190,6 +192,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         public string? QuietEnd { get; set; }
         public string? TimeZone { get; set; }
         public string? GroupMeBotId { get; set; }
+        public bool? UndraftedPenalty { get; set; }
         public int? PlacementTableId { get; set; }
         public List<PoolLeagueSetting>? Leagues { get; set; }
     }
@@ -228,6 +231,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         public int? MyPoolUserId { get; set; }
         public bool IsCommissioner { get; set; }
         public bool IsAdmin { get; set; }
+        public bool UndraftedPenalty { get; set; }
         public List<PlacementPointDto> PointsTable { get; set; } = new();
         public List<StandingRowDto> Standings { get; set; } = new();
         public List<DraftLeagueDto> Leagues { get; set; } = new();
@@ -265,6 +269,8 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         public int? PlaceFrom { get; set; }
         public int? PlaceTo { get; set; }
         public decimal Points { get; set; }
+        /// <summary>Set when the undrafted penalty halved this pick: the undrafted team that finished ahead.</summary>
+        public string? BehindUndrafted { get; set; }
         /// <summary>alive | placed | out</summary>
         public string State { get; set; } = "alive";
     }

@@ -238,6 +238,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                 QuietStart = c.QuietStart?.ToString("HH:mm"),
                 QuietEnd = c.QuietEnd?.ToString("HH:mm"),
                 TimeZone = c.TimeZone,
+                UndraftedPenalty = c.UndraftedPenalty,
                 ServerNow = _now(),
                 ViewerPoolUserId = me?.Id,
                 ViewerIsCommissioner = me?.IsCommissioner ?? false,
@@ -646,7 +647,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             if (!CanCommish(l, actor)) return MsdResult.Forbidden();
             var c = l.Contest;
             var setup = c.Status == MsdConstants.Status.Setup;
-            var before = new { c.Rounds, c.PickClockMinutes, c.QuietStart, c.QuietEnd, c.TimeZone, c.PlacementTableId, l.Pool.Name };
+            var before = new { c.Rounds, c.PickClockMinutes, c.QuietStart, c.QuietEnd, c.TimeZone, c.PlacementTableId, c.UndraftedPenalty, l.Pool.Name };
 
             if (!string.IsNullOrWhiteSpace(req.Name)) l.Pool.Name = req.Name.Trim();
             if (req.PickClockMinutes is int mins)
@@ -667,6 +668,8 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                 catch (Exception) { return MsdResult.BadRequest("Unknown time zone."); }
                 c.TimeZone = req.TimeZone;
             }
+            // Scoring rule; changeable any time (standings are computed on read), audited below.
+            if (req.UndraftedPenalty is bool pen) c.UndraftedPenalty = pen;
             if (req.GroupMeBotId != null) c.GroupMeBotId = string.IsNullOrWhiteSpace(req.GroupMeBotId) ? null : req.GroupMeBotId.Trim();
 
             if (req.Rounds != null || req.PlacementTableId != null || req.Leagues != null)

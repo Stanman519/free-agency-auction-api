@@ -235,7 +235,16 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             var standings = ContestStandingsCalculator.Compute(
                 members.Select(m => new StandingMember(m.Id, m.ManualTiebreak)),
                 picks.Select(p => new StandingPick(p.PoolUserId, p.Round, p.SeasonId, p.CompetitorId)),
-                placementByKey, table, contest.Rounds);
+                placementByKey, table, contest.Rounds, undraftedPenalty: contest.UndraftedPenalty);
+            var behindIds = standings.SelectMany(r => r.Picks).Where(sp => sp.BehindUndraftedId != null)
+                .Select(sp => sp.BehindUndraftedId!.Value).Distinct().ToList();
+            var behindNames = behindIds.Count == 0
+                ? new Dictionary<(int, int), string>()
+                : await (from sc in _db.SeasonCompetitors
+                         join c in _db.Competitors on sc.CompetitorId equals c.Id
+                         where seasonIds.Contains(sc.SeasonId) && behindIds.Contains(sc.CompetitorId)
+                         select new { sc.SeasonId, sc.CompetitorId, Name = sc.DisplayName ?? c.Name })
+                    .ToDictionaryAsync(x => (x.SeasonId, x.CompetitorId), x => x.Name);
 
             var seasonById = seasons.ToDictionary(s => s.Id);
             var pickByKey = picks.ToDictionary(p => (p.PoolUserId, p.SeasonId, p.CompetitorId));
@@ -254,6 +263,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                 MyPoolUserId = me?.Id,
                 IsCommissioner = me?.IsCommissioner ?? false,
                 IsAdmin = viewer?.IsAdmin ?? false,
+                UndraftedPenalty = contest.UndraftedPenalty,
                 PointsTable = table.OrderBy(kv => kv.Key).Select(kv => new PlacementPointDto { Place = kv.Key, Points = kv.Value }).ToList(),
                 Standings = standings.Select(r =>
                 {
@@ -277,6 +287,7 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                             PlaceFrom = sp.Placement?.PlaceFrom,
                             PlaceTo = sp.Placement?.PlaceTo,
                             Points = Math.Round(sp.Points, 2),
+                            BehindUndrafted = sp.BehindUndraftedId is int bid ? behindNames.GetValueOrDefault((s.Id, bid), $"#{bid}") : null,
                             State = State(s, sp)
                         };
                     }).OrderBy(p => p.OverallPick).ToList();

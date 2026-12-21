@@ -146,6 +146,29 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             return sorted[sorted.Count / 2];
         }
 
+        /// <summary>Known name a book uses → the name in our catalog (normalized both sides).</summary>
+        public static readonly IReadOnlyDictionary<string, string> PersonAliases = new Dictionary<string, string>
+        {
+            [NormName("Joohyung Kim")] = NormName("Tom Kim"),
+            [NormName("Byeong Hun An")] = NormName("Ben An"),
+        };
+
+        private static readonly HashSet<string> Suffixes = new(StringComparer.OrdinalIgnoreCase) { "jr", "sr", "ii", "iii", "iv" };
+
+        /// <summary>
+        /// Loose key for a person: first initial + last name ("Matthew Fitzpatrick" and "Matt Fitzpatrick" → "m|fitzpatrick";
+        /// "Eugenio Lopez Chacarra" → "e|chacarra"). Only used when it's unique in the field.
+        /// </summary>
+        public static string? PersonKey(string? name)
+        {
+            var parts = (name ?? "").Split(new[] { ' ', '-' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(p => p.Trim('.', ',')).Where(p => p.Length > 0 && !Suffixes.Contains(p)).ToList();
+            if (parts.Count < 2) return null;
+            var first = NormName(parts[0]);
+            var last = NormName(parts[^1]);
+            return first.Length == 0 || last.Length == 0 ? null : $"{first[0]}|{last}";
+        }
+
         /// <summary>Lowercase, accents stripped, letters/digits only: "Ludvig Åberg" → "ludvigaberg".</summary>
         public static string NormName(string? s)
         {
@@ -283,6 +306,8 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
         public int Updated { get; set; }
         public int Cleared { get; set; }
         public int KeptManual { get; set; }
+        /// <summary>Golfers priced by the feed but missing from the field, added to it.</summary>
+        public int Added { get; set; }
         public int FieldSize { get; set; }
         /// <summary>Prices are this season's, standing in until next season's board is posted.</summary>
         public bool Proxy { get; set; }
@@ -401,10 +426,28 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
                             foreach (var f in field)
                                 foreach (var n in Names(f.C, f.Sc))
                                     byName.TryAdd(n, f.Sc);
+                            var byPerson = x.League.CompetitorType == "individual"
+                                ? UniquePersonKeys(field.Select(f => (f.Sc, f.Sc.DisplayName ?? f.C.Name)))
+                                : new Dictionary<string, SeasonCompetitor>();
                             priced = new();
                             foreach (var (name, odds) in rows)
-                                if (byName.TryGetValue(OddsText.NormName(name), out var sc)) priced[sc] = odds;
+                            {
+                                var sc = MatchName(name, byName, byPerson);
+                                if (sc != null) priced.TryAdd(sc, odds);
                                 else unmatched.Add(name);
+                            }
+                            // Golf: a priced golfer missing from the field is added, so he can be drafted and (when
+                            // undrafted) still takes his real finish. Not from a stand-in board (last season's names).
+                            if (x.League.CompetitorType == "individual" && !proxy && unmatched.Count > 0)
+                            {
+                                // Skip a name whose initial+last matches anyone in the field (ambiguous, e.g. two "a|fitzpatrick"): leave it unmatched for Admin.
+                                var fieldKeys = field.Select(f => OddsText.PersonKey(f.Sc.DisplayName ?? f.C.Name)).Where(k => k != null).ToHashSet();
+                                var toAdd = rows.Where(r => unmatched.Contains(r.Name) && !fieldKeys.Contains(OddsText.PersonKey(r.Name))).ToList();
+                                var added = await AddMissingGolfers(x.League.Id, x.Season.Id, toAdd, byName);
+                                foreach (var (sc, odds) in added) { priced[sc] = odds; field.Add(new { Sc = sc, C = sc.Competitor }); }
+                                unmatched.RemoveAll(n => byName.ContainsKey(OddsText.NormName(n)));
+                                line.Added = added.Count;
+                            }
                             line.Source = $"{SourceOddsApi}:{key}{(proxy ? OddsSources.ProxyTag : "")}";
                             if (proxy)
                             {
@@ -448,13 +491,66 @@ namespace FreeAgencyAuctionAPI.MultiSportDraft
             {
                 ActorOwnerId = actor.IsSystem ? null : actor.OwnerId,
                 Action = "odds.refresh",
-                Payload = JsonSerializer.Serialize(result.Leagues.Select(l => new { l.Code, l.Source, l.Updated, l.Cleared, l.KeptManual, l.Note })),
+                Payload = JsonSerializer.Serialize(result.Leagues.Select(l => new { l.Code, l.Source, l.Updated, l.Cleared, l.KeptManual, l.Added, l.Note })),
                 CreatedAt = now
             });
             await _db.SaveChangesAsync();
             _logger.LogInformation("Odds refresh {Year}: {Summary}", req.Year,
                 string.Join(", ", result.Leagues.Select(l => $"{l.Code}={l.Updated}{(l.Source == null ? "(skip)" : "")}")));
             return MsdResult.Success(result);
+        }
+
+        /// <summary>Exact normalized name, then a known alias, then first initial + last name (individuals only).</summary>
+        public static SeasonCompetitor? MatchName(string feedName, IReadOnlyDictionary<string, SeasonCompetitor> byName,
+            IReadOnlyDictionary<string, SeasonCompetitor> byPerson)
+        {
+            var n = OddsText.NormName(feedName);
+            if (byName.TryGetValue(n, out var sc)) return sc;
+            if (OddsText.PersonAliases.TryGetValue(n, out var alias) && byName.TryGetValue(alias, out sc)) return sc;
+            var pk = OddsText.PersonKey(feedName);
+            return pk != null && byPerson.TryGetValue(pk, out sc) ? sc : null;
+        }
+
+        /// <summary>Person key → competitor, dropping keys two field entries share (e.g. two "j|thomas").</summary>
+        public static Dictionary<string, SeasonCompetitor> UniquePersonKeys(IEnumerable<(SeasonCompetitor Sc, string Name)> field)
+        {
+            var result = new Dictionary<string, SeasonCompetitor>();
+            var clash = new HashSet<string>();
+            foreach (var (sc, name) in field)
+            {
+                var k = OddsText.PersonKey(name);
+                if (k == null || clash.Contains(k)) continue;
+                if (!result.TryAdd(k, sc)) { result.Remove(k); clash.Add(k); }
+            }
+            return result;
+        }
+
+        /// <summary>Feed golfers not in the season field: reuse the league's competitor row by name, else create one; add to the field.</summary>
+        private async Task<List<(SeasonCompetitor Sc, int Odds)>> AddMissingGolfers(int leagueId, int seasonId,
+            List<(string Name, int Odds)> rows, Dictionary<string, SeasonCompetitor> byName)
+        {
+            var added = new List<(SeasonCompetitor, int)>();
+            if (rows.Count == 0) return added;
+            var existing = new Dictionary<string, Competitor>();
+            foreach (var c in await _db.Competitors.Where(c => c.SportLeagueId == leagueId).ToListAsync())
+                existing.TryAdd(OddsText.NormName(c.Name), c);
+            foreach (var (name, odds) in rows)
+            {
+                var key = OddsText.NormName(name);
+                if (key.Length == 0 || byName.ContainsKey(key)) continue;
+                if (!existing.TryGetValue(key, out var comp) && OddsText.PersonAliases.TryGetValue(key, out var alias)) existing.TryGetValue(alias, out comp);
+                if (comp == null)
+                {
+                    comp = new Competitor { SportLeagueId = leagueId, Name = name.Trim() };
+                    _db.Competitors.Add(comp);
+                    existing[key] = comp;
+                }
+                var sc = new SeasonCompetitor { SeasonId = seasonId, Competitor = comp };
+                _db.SeasonCompetitors.Add(sc);
+                byName[key] = sc;
+                added.Add((sc, odds));
+            }
+            return added;
         }
 
         private static string? EspnId(string externalIds)
