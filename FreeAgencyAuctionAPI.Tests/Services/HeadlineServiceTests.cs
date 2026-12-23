@@ -189,5 +189,24 @@ namespace FreeAgencyAuctionAPI.Tests.Services
             Assert.Contains("4", owner.Text);   // real day count from the won-lot timestamp
             Assert.Contains("100", owner.Text);
         }
-    }
+    
+        [Fact]
+        public async Task RecomputeAll_NotAuctioning_CachesFlag_SkipsDbOnNextRun()
+        {
+            using var db = NewDb();
+            db.Leagues.Add(new LeagueEntity { Mflid = LeagueId, Name = "L", Isauctioning = false });
+            await db.SaveChangesAsync();
+            var flags = new AuctionFlagCache();
+            var svc = new HeadlineService(db, new HeadlineRepo(db, NullLogger<HeadlineRepo>.Instance), new Mock<IHubContext<AuctionHub>>().Object,
+                new Mock<IMflApi>().Object, new Mock<IMflService>().Object, Options.Create(new AppConfig()), NullLogger<HeadlineService>.Instance, flags);
+
+            await svc.RecomputeAllForLeague(LeagueId);
+            db.Leagues.Single().Isauctioning = true; // flipped in DB; cache should still say off
+            await db.SaveChangesAsync();
+            await svc.RecomputeAllForLeague(LeagueId);
+
+            Assert.False(await flags.IsAuctioning(LeagueId, () => throw new Exception("should be cached")));
+            Assert.Empty(await svc.GetActive(LeagueId));
+        }
+}
 }

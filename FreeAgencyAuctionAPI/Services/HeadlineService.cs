@@ -30,6 +30,7 @@ namespace FreeAgencyAuctionAPI.Services
         private readonly IMflService _mflService;
         private readonly IOptions<AppConfig> _options;
         private readonly ILogger<HeadlineService> _logger;
+        private readonly AuctionFlagCache _auctionFlags;
         private static readonly ConcurrentDictionary<(int leagueId, int mflId), DateTime> _bidThrottle = new();
         private static readonly TimeSpan ThrottleWindow = TimeSpan.FromSeconds(10);
         private static readonly TimeSpan PlayerCooldown = TimeSpan.FromHours(6);
@@ -42,8 +43,9 @@ namespace FreeAgencyAuctionAPI.Services
         private const int BigContractMinValue = 50; // salary * years floor for a "blockbuster"
         private const int BigSpendMinTotal = 50;    // auction-spend floor before "top spender" is a story
 
-        public HeadlineService(AuctionContext db, IHeadlineRepo repo, IHubContext<AuctionHub> hub, IMflApi mflApi, IMflService mflService, IOptions<AppConfig> options, ILogger<HeadlineService> logger)
+        public HeadlineService(AuctionContext db, IHeadlineRepo repo, IHubContext<AuctionHub> hub, IMflApi mflApi, IMflService mflService, IOptions<AppConfig> options, ILogger<HeadlineService> logger, AuctionFlagCache auctionFlags = null)
         {
+            _auctionFlags = auctionFlags ?? new AuctionFlagCache();
             _db = db;
             _repo = repo;
             _hub = hub;
@@ -83,8 +85,10 @@ namespace FreeAgencyAuctionAPI.Services
 
         public async Task RecomputeAllForLeague(int leagueId)
         {
-            var league = await _db.Leagues.FirstOrDefaultAsync(l => l.Mflid == leagueId);
-            if (league == null || !league.Isauctioning)
+            // Cached: this runs every 10 min all year; a DB read each time keeps Neon awake.
+            var auctioning = await _auctionFlags.IsAuctioning(leagueId,
+                () => _db.Leagues.AnyAsync(l => l.Mflid == leagueId && l.Isauctioning));
+            if (!auctioning)
             {
                 _logger.LogDebug("Skipping headline recompute for league {leagueId} (not auctioning)", leagueId);
                 return;

@@ -107,6 +107,7 @@ namespace FreeAgencyAuctionAPI
             services.AddScoped<IOwnerRepo, OwnerRepo>();
             services.AddScoped<IBidLotRepo, BidLotRepo>();
             services.AddScoped<IHeadlineRepo, HeadlineRepo>();
+            services.AddSingleton<AuctionFlagCache>();
             services.AddScoped<IHeadlineService, HeadlineService>();
             services.AddScoped<IOwnerQuoteRepo, OwnerQuoteRepo>();
             services.AddScoped<IConfidencePickValidationService, ConfidencePickValidationService>();
