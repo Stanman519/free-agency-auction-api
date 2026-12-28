@@ -79,7 +79,9 @@ namespace FreeAgencyAuctionAPI
                     }
                 });
             });
-            services.AddSingleton(RestClient.For<IGMBot>($"{Configuration["ServiceUrls:BotApi"]}/Bot"));
+            var gmBot = RestClient.For<IGMBot>($"{Configuration["ServiceUrls:BotApi"]}/Bot");
+            gmBot.ApiKey = Configuration["AdminApiKey"];
+            services.AddSingleton(gmBot);
             var mflGlobal = RestClient.For<IGlobalMflApi>("https://api.myfantasyleague.com");
             mflGlobal.CommishCookie = appConfig.Mfl.CommishCookie;
             services.AddSingleton(mflGlobal);

@@ -5,6 +5,10 @@ namespace FreeAgencyAuctionAPI.Repos
 {
     public interface IGMBot
     {
+        // bot-api requires the shared admin key on these endpoints
+        [Header("X-Api-Key")]
+        string ApiKey { get; set; }
+
         [Post("auctionError")]
         Task NotifyMflError([Body] BotMessage message);
         [Post("stanfan-msg")]
