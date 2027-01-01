@@ -74,7 +74,7 @@ namespace FreeAgencyAuctionAPI.Repos
                 LeagueId = body.leagueId,
                 LeagueOwnerId = leagueOwner.Leagueownerid,
                 OriginalSalary = body.player.Salary ?? 0,
-                Year = DateTime.UtcNow.Year,
+                Year = Utils.CurrentYear,
                 PlayerId = body.player.MflId,
                 BuyoutPenalty = (decimal)Math.Round((body.player.Salary ?? 0) * 0.2, 2)
 

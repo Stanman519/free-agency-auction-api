@@ -1259,7 +1259,7 @@ namespace FreeAgencyAuctionAPI.Services
 
                 var allTags = _pRepo.GetAllTagsForLeague(leagueId);
                 var allTagsForThisFranchise = allTags.Where(t => t.Leagueownerid == leagueOwner.Leagueownerid).ToList();
-                var tagNotUsedYet = allTagsForThisFranchise.FirstOrDefault(t => t.Year == DateTime.UtcNow.Year) == null;
+                var tagNotUsedYet = allTagsForThisFranchise.FirstOrDefault(t => t.Year == Utils.CurrentYear) == null;
                 
 
                 var myCurrentRoster = thisRosterRootTask.Result.error == null ? thisRosterRootTask.Result.rosters.franchise.FirstOrDefault(f => int.Parse(f.id) == leagueOwner.Mflfranchiseid).player : new List<Player>();
@@ -1665,7 +1665,8 @@ namespace FreeAgencyAuctionAPI.Services
             // get all scores from mfl with YTD as W
             // get players from mfl 
             // get contracts from mfl
-            var year = DateTime.UtcNow.Month < 8 ? Utils.CurrentYear - 1 : Utils.CurrentYear;
+            // last finished season's scores: calendar-based on purpose (Utils.CurrentYear already lags in Jan-Feb)
+            var year = DateTime.UtcNow.Month < 8 ? DateTime.UtcNow.Year - 1 : DateTime.UtcNow.Year;
             var apiKey = _options.Value.Mfl.MflApiKey.FirstOrDefault(k => k.id == leagueId).key;
             if (apiKey == null) return new List<PlayerEligibility>();
             var scorePlayerTask = _leagueApi.GetMflPositionScoresByYear(leagueId, year, string.Empty, apiKey);

@@ -188,7 +188,7 @@ namespace FreeAgencyAuctionAPI
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         public async Task<IActionResult> GetWaiverExtensionCandidates([Path] int leagueId, [Path] int leagueOwnerId, [Path] int mflFranchiseId)
         {
-            var alreadyUsedExtension = await _db.WaiverExtensions.FirstOrDefaultAsync(w => w.Year == DateTime.UtcNow.Year && leagueId == w.LeagueId && leagueOwnerId == w.LeagueOwnerId);
+            var alreadyUsedExtension = await _db.WaiverExtensions.FirstOrDefaultAsync(w => w.Year == Utils.CurrentYear && leagueId == w.LeagueId && leagueOwnerId == w.LeagueOwnerId);
             if (alreadyUsedExtension != null) return Ok(new List<PlayerDTO>());
             var candidates = await _mfl.GetWaiverExtensionCandidates(leagueId, leagueOwnerId, mflFranchiseId);
             return Ok(candidates);
@@ -344,7 +344,7 @@ namespace FreeAgencyAuctionAPI
         public async Task<IActionResult> SubmitWaiverExtension([FromBody] FranchiseTagRequestBody body)
         {
             var alreadyExtended = await _db.WaiverExtensions
-                .AnyAsync(w => w.LeagueOwnerId == body.leagueOwnerId && w.PlayerId == body.mflPlayerId && w.Year == DateTime.UtcNow.Year);
+                .AnyAsync(w => w.LeagueOwnerId == body.leagueOwnerId && w.PlayerId == body.mflPlayerId && w.Year == Utils.CurrentYear);
             if (alreadyExtended)
                 return Conflict(new ErrorResponse("This player has already been extended this year."));
 
@@ -354,7 +354,7 @@ namespace FreeAgencyAuctionAPI
             {
                 LeagueId = body.leagueId,
                 LeagueOwnerId = body.leagueOwnerId,
-                Year = DateTime.UtcNow.Year,
+                Year = Utils.CurrentYear,
                 PlayerId = body.mflPlayerId
             };
             await _pRepo.AddWaiverExtensionForTeam(waiver);
@@ -428,7 +428,7 @@ namespace FreeAgencyAuctionAPI
             {
                 Mflleagueid = body.leagueId,
                 Leagueownerid = body.leagueOwnerId,
-                Year = DateTime.UtcNow.Year,
+                Year = Utils.CurrentYear,
                 Tagprice = body.tagSalary,
                 Position = player.position,
                 Originalsalary = 0,
@@ -466,7 +466,7 @@ namespace FreeAgencyAuctionAPI
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         public async Task<IActionResult> RejectPendingTrade([Path] int leagueId, [Path] int tradeId, [Path] int leagueOwnerId, [Path] int mflFranchiseId, [Path] string comments)
         {
-            var year = DateTime.UtcNow.Year;
+            var year = Utils.CurrentYear;
             var response = "reject";
             await _mfl.ResponseToMflTrade(year, leagueId, tradeId, response, comments, mflFranchiseId.ToString("D4"));
             return Ok();
@@ -478,7 +478,7 @@ namespace FreeAgencyAuctionAPI
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         public async Task<IActionResult> Revoke([Path] int leagueId, [Path] int tradeId, [Path] int leagueOwnerId, [Path] int mflFranchiseId, [Path] string comments)
         {
-            var year = DateTime.UtcNow.Year;
+            var year = Utils.CurrentYear;
             var response = "revoke";
             await _mfl.ResponseToMflTrade(year, leagueId, tradeId, response, comments, mflFranchiseId.ToString("D4"));
             return Ok();
@@ -489,7 +489,7 @@ namespace FreeAgencyAuctionAPI
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         public async Task<IActionResult> Accept([Path] int leagueId, [Path] int tradeId, [Path] int leagueOwnerId, [Path] int mflFranchiseId)
         {
-            var year = DateTime.UtcNow.Year;
+            var year = Utils.CurrentYear;
             var response = "accept";
             await _mfl.ResponseToMflTrade(year, leagueId, tradeId, response, string.Empty, mflFranchiseId.ToString("D4"));
             return Ok();

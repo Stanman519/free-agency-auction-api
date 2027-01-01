@@ -1,11 +1,21 @@
 using System;
 using System.Collections.Generic;
+using Microsoft.Extensions.Configuration;
 
 namespace FreeAgencyAuctionAPI.Services
 {
     public static class Utils
     {
-        public static int CurrentYear => DateTime.UtcNow.Year;
+        // MFL season year (MFL league year + season records: tags, buyouts, holdouts, waiver extensions).
+        // MFL only opens next year's league at renewal, so months before SeasonStartMonth still belong
+        // to last season. Env: Mfl__SeasonStartMonth (default 3 = March). Keep in step with bot-api.
+        public static int CurrentYear => SeasonYearAt(DateTime.UtcNow, SeasonStartMonth);
+        public const int DefaultSeasonStartMonth = 3;
+        public static int SeasonStartMonth { get; private set; } = DefaultSeasonStartMonth;
+        public static int SeasonYearAt(DateTime utc, int startMonth) => utc.Month < startMonth ? utc.Year - 1 : utc.Year;
+        public static int ReadSeasonStartMonth(IConfiguration config) =>
+            Math.Clamp(config.GetValue("Mfl:SeasonStartMonth", DefaultSeasonStartMonth), 1, 12);
+        public static void InitSeasonFromConfiguration(IConfiguration config) => SeasonStartMonth = ReadSeasonStartMonth(config);
 
         /// <summary>The public read-only demo league (Neon). See DemoController.</summary>
         public const int DemoLeagueId = -32;

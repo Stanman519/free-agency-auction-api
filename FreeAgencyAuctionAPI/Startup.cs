@@ -28,6 +28,7 @@ namespace FreeAgencyAuctionAPI
         
         public void ConfigureServices(IServiceCollection services)
         {
+            Utils.InitSeasonFromConfiguration(Configuration);
             var appConfig = new AppConfig();
             Configuration.Bind(appConfig);
             services.Configure<AppConfig>(Configuration);
